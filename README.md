@@ -69,21 +69,30 @@ Analysis stages run up to 40 articles concurrently by default; use `--analysis-w
 HN story discovery and selected article/comment fetching have an independent 40-worker default controlled by `--fetch-workers`.
 Prompt generation uses the analysis worker limit, and each story's independent grader calls run concurrently before any required adjudication.
 After an `all` run, the terminal prints a consolidated report with wall-clock time, estimated cost, API and web-search usage, story and forecast coverage, resolution and evidence metrics, adjudications, and the qualified leaderboard. When nobody qualifies, it shows the leading provisional records instead.
-Long-running stages also stream detailed progress: every serial HN discovery request and response, every story fetch, and every analysis job start and completion. Paid-stage completion lines include cumulative API responses, web searches, estimated cost, and elapsed time. Run Python unbuffered (`python -u`) when output is being redirected or captured.
+Long-running stages also stream detailed progress: every serial HN discovery request and response, every story fetch, and every analysis job start and completion. Paid-stage completion lines include that item's elapsed time, whole-stage elapsed time, cumulative API responses, web searches, and estimated cost. Run Python unbuffered (`python -u`) when output is being redirected or captured.
 
 ## Measured model cost and speed
 
-These are observed results from the local 300-story corpus on August 2, 2026. Luna and DeepSeek used 40 analysis workers; MiMo retries used 10. Elapsed values are spans between the first and last metered API records, including pauses and resumptions, rather than pure active processing time.
+These are observed results from the local 300-story corpus on August 2, 2026. Luna and DeepSeek used 40 analysis workers; MiMo used 10. Each stage's Completed/Errors/Cost/Time/Throughput/Cost per story are scoped to that stage alone; **End-to-end** rolls the same six numbers up to only the stories that finished extraction, research, and judgment. Time is running time, not wall-clock span: it is the time between a stage's first and last billed record with idle gaps longer than 30 minutes removed, so a genuine stall (an API key budget limit, a manual resume) doesn't get counted as work, while normal lulls between concurrent workers finishing do. Errors counts distinct stories billed at that stage whose artifact does not currently exist (a story can be billed more than once before it produces a usable result, or not at all).
 
-| Run | Completed workload | API responses | Web searches | Cost | Metered span | Throughput | Cost per completed story |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `gpt-5.6-luna` (medium reasoning) | 300 extraction + research + judgment pipelines | 1,239 | 2,097 | $30 | 31 min | 570 end-to-end stories/hour | $0.10 |
-| `deepseek/deepseek-v4-pro` (xhigh reasoning) | 114 extractions; research and judgment not run | 149 | 0 | $7.0 | 74 min | 93 extracted stories/hour | $0.061 |
-| `xiaomi/mimo-v2.5` (provider-default reasoning) | 120 completed story evaluations; 264 claims, 109 resolved | 571 | 480 | $8.3 | 5.7 hr | 21 completed stories/hour | $0.069 |
+| Run | Effort | Stage | Completed | Errors | Cost | Time | Throughput | Cost / story |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gpt-5.6-luna` | medium | Extract | 300 | 0 | $3.059 | 0.33 hr | 897/hr | $0.010 |
+| `gpt-5.6-luna` | medium | Research | 300 | 0 | $26.440 | 0.43 hr | 703/hr | $0.088 |
+| `gpt-5.6-luna` | medium | Judge | 300 | 0 | $0.924 | 0.39 hr | 776/hr | $0.003 |
+| `gpt-5.6-luna` | medium | **End-to-end** | **300** | **0** | **$30.424** | **0.52 hr** | **574/hr** | **$0.101** |
+| `deepseek/deepseek-v4-pro` | xhigh | Extract | 131 | 9 | $6.277 | 1.33 hr | 98/hr | $0.048 |
+| `deepseek/deepseek-v4-pro` | xhigh | Research | 114 | 5 | $11.387 | 1.17 hr | 98/hr | $0.100 |
+| `deepseek/deepseek-v4-pro` | xhigh | Judge | 114 | 0 | $1.385 | 0.15 hr | 782/hr | $0.012 |
+| `deepseek/deepseek-v4-pro` | xhigh | **End-to-end** | **114** | **186** | **$18.084** | **2.67 hr** | **43/hr** | **$0.159** |
+| `xiaomi/mimo-v2.5` | provider default | Extract | 120 | 179 | $1.044 | 2.72 hr | 44/hr | $0.009 |
+| `xiaomi/mimo-v2.5` | provider default | Research | 120 | 16 | $2.033 | 0.39 hr | 306/hr | $0.017 |
+| `xiaomi/mimo-v2.5` | provider default | Judge | 120 | 0 | $0.115 | 0.10 hr | 1,262/hr | $0.001 |
+| `xiaomi/mimo-v2.5` | provider default | **End-to-end** | **120** | **180** | **$3.192** | **3.58 hr** | **34/hr** | **$0.027** |
 
-The rows are not an end-to-end quality or price comparison. The Luna run completed web research and grading, while the stopped DeepSeek xhigh run only performed extraction. Luna spent $3.059148 on extraction, $26.440194 on research, and $0.924389 on judging. DeepSeek xhigh spent $6.951329 on extraction and $0.017122 repairing malformed structured output. The DeepSeek run also slowed as the cost limiter reduced effective concurrency near its cap.
+The rows are not a quality comparison; they measure completion and cost, not forecast accuracy. `gpt-5.6-luna` finished the full 300-story corpus cleanly (0 errors at every stage) with no gap over 30 minutes anywhere. `deepseek/deepseek-v4-pro` finished 114 stories end to end. It produced 131 extraction artifacts, but 17 did not receive evidence: five had billed research attempts without a usable artifact and 12 were not admitted before the cost cap. Those 17 were left incomplete rather than mixed into the final cohort because the evidence prompt changed from v3.0 to v3.1 before retries. All 114 completed stories use the v3.0 evidence prompt and produced 820 claims, including 359 resolved claims. DeepSeek's full ledger cost was $20.927; the End-to-end row attributes $18.084 to the 114 completed stories, while stage rows similarly exclude spend on stories without that stage's artifact.
 
-The MiMo row is a valid result for its 120 completed stories, but it is not a full-corpus comparison against Luna. The configured OpenRouter key hit its budget limit during the first research pass, which surfaced as widespread `403 Forbidden` responses; incomplete and malformed responses also occurred earlier. After the key limit was reset, the missing judgments were completed and the reports were rematerialized, yielding 109 resolved claims. The remaining 180 stories are incomplete, so selection effects from provider and budget failures may bias model-quality comparisons. This should not be attributed to MiMo quality or general OpenRouter availability. MiMo spent $5.0 on extraction and repair, $3.1 on research and repair, and $0.11 on judging. Its smoke test completed one story end to end in 3m17s for $0.093.
+`xiaomi/mimo-v2.5` stopped partway through the corpus: the OpenRouter key hit its budget limit during the first research pass (widespread `403 Forbidden` responses), on top of some earlier malformed/incomplete extractions. 120 stories finished all three stages; the other 180 were deliberately trimmed back to only their (free) fetched article and generated prompt, so a future run that adds more MiMo stories does full fresh work rather than reusing partially-paid-for pieces. That trim is why MiMo's Extract row shows 179 errors: it blends genuinely failed extraction attempts with the extractions that succeeded but were discarded because research or judgment never completed for that story. MiMo's Extract row excludes a roughly 3.4-hour gap within the extraction records themselves (07:40-10:24, then nothing until 13:46, most likely spanning the OpenRouter budget-limit period); a later, separate, since-stopped attempt to resume the run only added about 12 more seconds at the very end of that window. Its smoke test (a separate single-story run, not part of the 300-story corpus above) completed one story end to end in 3m17s for $0.093, with nothing failing.
 
 ## Data Directory Structure
 
@@ -123,8 +132,9 @@ output/
 - Leaderboard eligibility requires five resolved units across at least three articles and three topics.
 - Qualified users are ordered by the lower bound of their interval. Individual standout forecasts and provisional records are shown separately.
 - Evidence marked sufficient requires at least two independent domains, known publication dates no later than `--as-of`, and URLs returned by the model's web-search tool.
+- Research records `decidable_at`, the earliest time an outcome could be established from public evidence. Claims demonstrably decidable on or before their comment time are marked `already_decided`, remain visible for audit, and are excluded from accuracy scores and lead-time statistics. Same-day claims require timezone-aware timestamps to establish ordering; otherwise they remain insufficient rather than being falsely excluded.
 - Evidence sources that fail provenance, date, or cutoff validation are omitted with audit warnings; a dossier with fewer than two remaining domains is downgraded to insufficient.
-- Only sufficient-evidence claims are sent to the two graders. Insufficient claims are deterministically recorded as unresolved, and grader disagreements are adjudicated separately.
+- Only sufficient-evidence claims that became decidable after they were written are sent to the two graders. Insufficient claims are deterministically recorded as unresolved, already-decided claims are deterministically excluded, and grader disagreements are adjudicated separately.
 
 ## Cache cleanup
 

@@ -75,6 +75,7 @@ def evidence_payload(claim_id: str) -> dict:
             "claim_id": claim_id,
             "research_status": "sufficient",
             "outcome_summary": "Two independent reports document the result.",
+            "decidable_at": "2023-06-02",
             "resolution_date": "2023-06-01",
             "sources": [
                 {
@@ -252,6 +253,7 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
             )
 
         self.assertIn("1 succeeded, 1 failed", output.getvalue())
+        self.assertEqual(output.getvalue().count("item_elapsed="), 2)
 
     def test_mimo_uses_openrouter_adapter(self):
         model = "xiaomi/mimo-v2.5"
@@ -480,6 +482,77 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
         self.assertEqual(result["claims"][0]["research_status"], "sufficient")
         self.assertEqual(len(result["claims"][0]["sources"]), 2)
 
+    def test_sufficient_evidence_without_decidable_date_is_downgraded(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["decidable_at"] = None
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["research_status"], "insufficient")
+        self.assertTrue(any("no decidable_at" in warning for warning in result["warnings"]))
+
+    def test_outcome_decidable_before_prediction_is_excluded(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["decidable_at"] = "2017-12-31"
+        payload["claims"][0]["resolution_date"] = "2017-12-30"
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["research_status"], "already_decided")
+        self.assertTrue(any("Excluded" in warning for warning in result["warnings"]))
+
+    def test_same_day_without_precise_ordering_is_insufficient(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["decidable_at"] = "2018-01-02"
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["research_status"], "insufficient")
+        self.assertTrue(any("same date" in warning for warning in result["warnings"]))
+
+    def test_same_day_precise_decision_before_prediction_is_excluded(self):
+        claim = {**validated_claim(), "comment_created_at": "2018-01-02T12:00:00Z"}
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["decidable_at"] = "2018-01-02T08:00:00Z"
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["research_status"], "already_decided")
+
+    def test_same_day_precise_decision_after_prediction_remains_sufficient(self):
+        claim = {**validated_claim(), "comment_created_at": "2018-01-02T12:00:00Z"}
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["decidable_at"] = "2018-01-02T18:00:00Z"
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["research_status"], "sufficient")
+
+    def test_invalid_already_decided_status_is_downgraded(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["research_status"] = "already_decided"
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["research_status"], "insufficient")
+        self.assertTrue(any("after prediction time" in warning for warning in result["warnings"]))
+
     def test_evidence_accepts_safe_partial_source_dates(self):
         claim = validated_claim()
         payload = evidence_payload(claim["claim_id"])
@@ -593,6 +666,26 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
 
         self.assertEqual(result["judgments"][0]["outcome"], "unresolved")
         self.assertEqual(result["judgments"][0]["confidence"], 1.0)
+
+    def test_already_decided_claim_is_deterministically_excluded(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["decidable_at"] = "2017-12-31"
+        evidence = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        completed = pipeline.complete_grader_judgments(
+            {"judgments": []}, [claim], evidence
+        )
+        consensus = pipeline.build_consensus(
+            [claim], evidence, [completed, completed]
+        )
+
+        self.assertEqual(completed["judgments"][0]["outcome"], "already_decided")
+        self.assertEqual(consensus[0]["outcome"], "already_decided")
+        self.assertIsNone(consensus[0]["score"])
+        self.assertIsNone(consensus[0]["lead_years"])
 
     def test_evidence_drops_unconsulted_source(self):
         claim = validated_claim()
@@ -893,6 +986,16 @@ class RankingAndLifecycleTests(unittest.TestCase):
                 start=1,
             )
         ]
+        claims.append({
+            **ranking_claim(6, "article-0", "capabilities"),
+            "outcome": "already_decided",
+            "score": None,
+            "resolution_date": "2017-12-31",
+            "decidable_at": "2017-12-31",
+            "lead_years": None,
+            "research_status": "already_decided",
+            "rationale": "The outcome was already public when the statement was written.",
+        })
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             data_dir = root / "data" / "2020-02-14"
@@ -928,7 +1031,11 @@ class RankingAndLifecycleTests(unittest.TestCase):
             report = output.getvalue()
             self.assertIn("Wall-clock time: 1m 05s", report)
             self.assertIn("Estimated API cost: $0.010320", report)
-            self.assertIn("Coverage: 3 stories, 5 forecasts, 5 resolved (100.0%), 1 insight", report)
+            self.assertIn(
+                "Coverage: 3 stories, 6 forecasts, 5 resolved (100.0% of eligible), "
+                "1 already-decided excluded, 1 insight",
+                report,
+            )
             self.assertIn(
                 "Source access: 2 readable article bodies, 1 unavailable (1 evaluated from HN comments)",
                 report,
@@ -936,6 +1043,7 @@ class RankingAndLifecycleTests(unittest.TestCase):
             self.assertIn("Leaderboard (qualified)", report)
             self.assertIn("1. forecaster", report)
             self.assertEqual(result["eligible_forecasters"], 1)
+            self.assertEqual(result["already_decided"], 1)
             self.assertEqual(result["unreadable_articles"], 1)
             self.assertTrue((data_dir / "cost.json").exists())
 

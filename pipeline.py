@@ -80,8 +80,8 @@ class Comment:
 
 SCHEMA_VERSION = 3
 EXTRACTION_PROMPT_VERSION = "3.2"
-EVIDENCE_PROMPT_VERSION = "3.0"
-JUDGMENT_PROMPT_VERSION = "3.1"
+EVIDENCE_PROMPT_VERSION = "3.1"
+JUDGMENT_PROMPT_VERSION = "3.2"
 MIN_RESOLVED_FORECASTS = 5
 MIN_DISTINCT_ARTICLES = 3
 MIN_DISTINCT_TOPICS = 3
@@ -964,8 +964,12 @@ EVIDENCE_SCHEMA = strict_object({
         "type": "array",
         "items": strict_object({
             "claim_id": {"type": "string"},
-            "research_status": {"type": "string", "enum": ["sufficient", "insufficient"]},
+            "research_status": {
+                "type": "string",
+                "enum": ["sufficient", "insufficient", "already_decided"],
+            },
             "outcome_summary": {"type": "string"},
+            "decidable_at": {"type": ["string", "null"]},
             "resolution_date": {"type": ["string", "null"]},
             "sources": {"type": "array", "items": SOURCE_SCHEMA},
         }),
@@ -997,6 +1001,34 @@ def parse_date_value(value: str | None, field_name: str) -> date | None:
         return date.fromisoformat(str(value)[:10])
     except ValueError as exc:
         raise ValueError(f"Invalid {field_name}: {value!r}") from exc
+
+
+def compare_temporal_values(left: str, right: str) -> int | None:
+    """Compare dated values, returning None when same-day ordering lacks precise times."""
+    left_date = parse_date_value(left, "left temporal value")
+    right_date = parse_date_value(right, "right temporal value")
+    if left_date < right_date:
+        return -1
+    if left_date > right_date:
+        return 1
+
+    def precise_datetime(value: str) -> datetime | None:
+        normalized = normalize_text(value)
+        if not re.match(r"^\d{4}-\d{2}-\d{2}[T ]", normalized):
+            return None
+        try:
+            parsed = datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(timezone.utc)
+
+    left_time = precise_datetime(left)
+    right_time = precise_datetime(right)
+    if left_time is None or right_time is None:
+        return None
+    return (left_time > right_time) - (left_time < right_time)
 
 
 def source_date_upper_bound(value: str, field_name: str) -> date:
@@ -1094,6 +1126,7 @@ def validate_evidence(payload: dict, claims: list[dict], as_of: date,
                 "claim_id": claim_id,
                 "research_status": "insufficient",
                 "outcome_summary": "The research response omitted this forecast.",
+                "decidable_at": None,
                 "resolution_date": None,
                 "sources": [],
             })
@@ -1106,6 +1139,7 @@ def validate_evidence(payload: dict, claims: list[dict], as_of: date,
         for fingerprint in source_url_fingerprints(source["url"])
     }
 
+    claims_by_id = {claim["claim_id"]: claim for claim in claims}
     validated = []
     for record in records:
         sources = []
@@ -1139,13 +1173,73 @@ def validate_evidence(payload: dict, claims: list[dict], as_of: date,
             })
 
         research_status = record.get("research_status")
-        if research_status not in {"sufficient", "insufficient"}:
+        if research_status not in {"sufficient", "insufficient", "already_decided"}:
             raise ValueError(f"Invalid research status for {record.get('claim_id')}")
-        if research_status == "sufficient" and len(source_domains) < 2:
+
+        if research_status in {"sufficient", "already_decided"} and len(source_domains) < 2:
             research_status = "insufficient"
             warnings.append(
                 f"Downgraded {record['claim_id']!r} to insufficient: fewer than two domains"
             )
+
+        prediction_value = claims_by_id[record["claim_id"]].get("comment_created_at")
+        prediction_date = parse_date_value(prediction_value, "comment_created_at")
+        decidable_value = normalize_text(str(record.get("decidable_at") or "")) or None
+        try:
+            decidable_at = parse_date_value(decidable_value, "decidable_at")
+            if decidable_at and decidable_at > as_of:
+                raise ValueError(f"newer than cutoff {as_of}")
+        except ValueError as exc:
+            warnings.append(f"Removed invalid decidable_at for {record['claim_id']!r}: {exc}")
+            decidable_at = None
+            research_status = "insufficient"
+
+        if research_status == "sufficient":
+            if decidable_at is None:
+                research_status = "insufficient"
+                warnings.append(
+                    f"Downgraded {record['claim_id']!r} to insufficient: no decidable_at"
+                )
+            elif prediction_date is None:
+                research_status = "insufficient"
+                warnings.append(
+                    f"Downgraded {record['claim_id']!r} to insufficient: no prediction date"
+                )
+            else:
+                temporal_order = compare_temporal_values(decidable_value, prediction_value)
+                if temporal_order is None:
+                    research_status = "insufficient"
+                    warnings.append(
+                        f"Downgraded {record['claim_id']!r} to insufficient: decidable_at and "
+                        "prediction are on the same date without precise, timezone-aware ordering"
+                    )
+                elif temporal_order <= 0:
+                    research_status = "already_decided"
+                    warnings.append(
+                        f"Excluded {record['claim_id']!r}: publicly decidable at "
+                        f"{decidable_value}, not after prediction time {prediction_value}"
+                    )
+        elif research_status == "already_decided":
+            if decidable_at is None or prediction_date is None:
+                research_status = "insufficient"
+                warnings.append(
+                    f"Downgraded {record['claim_id']!r} to insufficient: "
+                    "already_decided requires both decidable_at and prediction date"
+                )
+            else:
+                temporal_order = compare_temporal_values(decidable_value, prediction_value)
+                if temporal_order is None:
+                    research_status = "insufficient"
+                    warnings.append(
+                        f"Downgraded {record['claim_id']!r} to insufficient: same-day "
+                        "already_decided status requires precise, timezone-aware ordering"
+                    )
+                elif temporal_order > 0:
+                    research_status = "insufficient"
+                    warnings.append(
+                        f"Downgraded {record['claim_id']!r} to insufficient: decidable_at "
+                        f"{decidable_value} is after prediction time {prediction_value}"
+                    )
 
         try:
             resolution_date = parse_date_value(record.get("resolution_date"), "resolution_date")
@@ -1159,6 +1253,7 @@ def validate_evidence(payload: dict, claims: list[dict], as_of: date,
             "claim_id": record["claim_id"],
             "research_status": research_status,
             "outcome_summary": normalize_text(str(record.get("outcome_summary", ""))),
+            "decidable_at": decidable_value if decidable_at else None,
             "resolution_date": resolution_date.isoformat() if resolution_date else None,
             "sources": sources,
         })
@@ -1540,6 +1635,7 @@ def public_evidence(evidence: dict) -> dict:
             "claim_id": item["claim_id"],
             "research_status": item["research_status"],
             "outcome_summary": item["outcome_summary"],
+            "decidable_at": item.get("decidable_at"),
             "resolution_date": item["resolution_date"],
             "sources": item["sources"],
         } for item in evidence["claims"]],
@@ -1553,6 +1649,15 @@ def build_research_prompt(article: Article, claims: list[dict], as_of: date) -> 
         f"Use only evidence published on or before {as_of.isoformat()}.",
         "Search the web. Prefer primary, official, peer-reviewed, or high-quality reporting sources.",
         "Mark evidence sufficient only when at least two independent domains support an assessment.",
+        "For each claim, report decidable_at as the earliest date its outcome could be established "
+        "from public evidence; this can differ from the event's resolution_date.",
+        "When decidable_at is on the same calendar date as comment_created_at, provide a "
+        "timezone-aware ISO 8601 timestamp if public evidence establishes the ordering; otherwise "
+        "mark the evidence insufficient.",
+        "Use already_decided only when two independent domains establish that decidable_at was on "
+        "or before comment_created_at. Such a statement was never an eligible forecast.",
+        "Use sufficient only when decidable_at is after comment_created_at. Use insufficient when "
+        "decidable_at or that temporal ordering cannot be established.",
         "Cite only pages you opened through web search and whose publication date you can establish.",
         "If a source date cannot be established, omit that source and mark the evidence insufficient if needed.",
         "Do not decide whether the forecast is correct; produce a neutral outcome dossier.",
@@ -1570,6 +1675,8 @@ def build_judgment_prompt(article: Article, claims: list[dict], evidence: dict, 
         "Evaluate each historical forecast only against the supplied evidence dossier.",
         f"The evaluation cutoff is {as_of.isoformat()}.",
         "Use unresolved when evidence is insufficient or the forecast horizon has not elapsed.",
+        "Claims whose outcomes were already publicly decidable when written are excluded upstream "
+        "and must not be scored.",
         "Judge the claim as written. Do not reward a vague nearby idea or punish a reasonable uncertainty.",
         "Outcome meanings: true, mostly_true, mixed, mostly_false, false, unresolved.",
         f"Article title: {article.title}",
@@ -1588,12 +1695,12 @@ def build_judgment_prompt(article: Article, claims: list[dict], evidence: dict, 
     return "\n".join(lines)
 
 
-def _lead_years(comment_created_at: str, resolution_date: str | None) -> float | None:
+def _lead_years(comment_created_at: str, decidable_at: str | None) -> float | None:
     forecast_date = parse_date_value(comment_created_at, "comment_created_at")
-    resolved_date = parse_date_value(resolution_date, "resolution_date")
-    if not forecast_date or not resolved_date:
+    decision_date = parse_date_value(decidable_at, "decidable_at")
+    if not forecast_date or not decision_date or decision_date <= forecast_date:
         return None
-    return round(max(0.0, (resolved_date - forecast_date).days / 365.2425), 2)
+    return round((decision_date - forecast_date).days / 365.2425, 2)
 
 
 def build_consensus(claims: list[dict], evidence: dict, grader_results: list[dict],
@@ -1611,6 +1718,7 @@ def build_consensus(claims: list[dict], evidence: dict, grader_results: list[dic
     consensus = []
     for claim in claims:
         claim_id = claim["claim_id"]
+        evidence_item = evidence_by_id[claim_id]
         votes = [grader[claim_id] for grader in grader_maps]
         outcomes = {vote["outcome"] for vote in votes}
         if len(outcomes) == 1:
@@ -1625,18 +1733,23 @@ def build_consensus(claims: list[dict], evidence: dict, grader_results: list[dic
             decision_source = "adjudication"
 
         outcome = decision["outcome"]
+        is_scorable = evidence_item["research_status"] == "sufficient"
         consensus.append({
             **claim,
             "outcome": outcome,
-            "score": OUTCOME_SCORES.get(outcome),
+            "score": OUTCOME_SCORES.get(outcome) if is_scorable else None,
             "confidence": round(float(confidence), 3),
             "resolution_date": decision["resolution_date"],
-            "lead_years": _lead_years(claim["comment_created_at"], decision["resolution_date"]),
+            "decidable_at": evidence_item.get("decidable_at"),
+            "lead_years": (
+                _lead_years(claim["comment_created_at"], evidence_item.get("decidable_at"))
+                if is_scorable else None
+            ),
             "rationale": decision["rationale"],
             "decision_source": decision_source,
-            "research_status": evidence_by_id[claim_id]["research_status"],
-            "outcome_summary": evidence_by_id[claim_id]["outcome_summary"],
-            "sources": evidence_by_id[claim_id]["sources"],
+            "research_status": evidence_item["research_status"],
+            "outcome_summary": evidence_item["outcome_summary"],
+            "sources": evidence_item["sources"],
         })
     return consensus
 
@@ -1784,9 +1897,11 @@ def run_article_jobs(jobs: list[tuple], worker, max_workers: int, label: str,
 
     failures = []
     started_at = time.perf_counter()
+    item_started_at = {}
 
     def tracked_worker(job_number, job):
         article = job[1]
+        item_started_at[article.item_id] = time.perf_counter()
         print(
             f"[{label.lower()} start {job_number}/{len(jobs)}] "
             f"{article.item_id}: {article.title[:70]}",
@@ -1801,11 +1916,15 @@ def run_article_jobs(jobs: list[tuple], worker, max_workers: int, label: str,
         }
         for completed, future in enumerate(as_completed(futures), start=1):
             article = futures[future][1]
+            item_elapsed = format_duration(
+                time.perf_counter() - item_started_at[article.item_id]
+            )
             try:
                 detail = future.result()
                 progress = (
                     f"[{label.lower()} done {completed}/{len(jobs)}] {article.item_id}: "
-                    f"{detail}; elapsed={format_duration(time.perf_counter() - started_at)}"
+                    f"{detail}; item_elapsed={item_elapsed}; "
+                    f"elapsed={format_duration(time.perf_counter() - started_at)}"
                 )
                 if usage_log is not None:
                     with API_USAGE_LOCK:
@@ -1821,6 +1940,7 @@ def run_article_jobs(jobs: list[tuple], worker, max_workers: int, label: str,
                 print(
                     f"[{label.lower()} failed {completed}/{len(jobs)}] {article.item_id}: "
                     f"{type(exc).__name__}: {exc}; "
+                    f"item_elapsed={item_elapsed}; "
                     f"elapsed={format_duration(time.perf_counter() - started_at)}",
                     flush=True,
                 )
@@ -2174,19 +2294,41 @@ def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: i
 def _enforce_evidence_status(judgments: dict, evidence: dict) -> None:
     status_by_id = {item["claim_id"]: item["research_status"] for item in evidence["claims"]}
     for judgment in judgments["judgments"]:
-        if status_by_id[judgment["claim_id"]] == "insufficient" and judgment["outcome"] != "unresolved":
-            raise ValueError(f"Claim with insufficient evidence was scored: {judgment['claim_id']}")
+        status = status_by_id[judgment["claim_id"]]
+        expected_outcome = {
+            "insufficient": "unresolved",
+            "already_decided": "already_decided",
+        }.get(status)
+        if expected_outcome and judgment["outcome"] != expected_outcome:
+            raise ValueError(
+                f"Claim with {status} evidence status had outcome "
+                f"{judgment['outcome']!r}: {judgment['claim_id']}"
+            )
 
 
 def complete_grader_judgments(graded: dict, claims: list[dict], evidence: dict) -> dict:
-    """Add deterministic unresolved decisions for claims lacking sufficient evidence."""
-    status_by_id = {item["claim_id"]: item["research_status"] for item in evidence["claims"]}
+    """Add deterministic non-scoring decisions for claims graders must not receive."""
+    evidence_by_id = {item["claim_id"]: item for item in evidence["claims"]}
     graded_by_id = {item["claim_id"]: item for item in graded["judgments"]}
     completed = []
     for claim in claims:
         claim_id = claim["claim_id"]
-        if status_by_id[claim_id] == "sufficient":
+        evidence_item = evidence_by_id[claim_id]
+        status = evidence_item["research_status"]
+        if status == "sufficient":
             completed.append(graded_by_id[claim_id])
+        elif status == "already_decided":
+            decidable_at = evidence_item.get("decidable_at")
+            completed.append({
+                "claim_id": claim_id,
+                "outcome": "already_decided",
+                "confidence": 1.0,
+                "resolution_date": evidence_item.get("resolution_date") or decidable_at,
+                "rationale": (
+                    f"Excluded from scoring because the outcome was publicly decidable by "
+                    f"{decidable_at}, not after this statement was written."
+                ),
+            })
         else:
             completed.append({
                 "claim_id": claim_id,
@@ -3252,7 +3394,7 @@ def stage_render_hall_of_fame():
             f'<p>{user["num_forecast_units"]} independent forecast units across '
             f'{user["num_articles"]} articles and {user["num_topics"]} topics</p></div>'
             f'<div class="rating"><strong>{user["posterior_score"]:+.2f}</strong>'
-            f'<span>95% interval {interval}</span></div></article>'
+            f'<span>shrunk score, -1 to +1</span><span>95% interval {interval}</span></div></article>'
         )
 
     page_html = """<!DOCTYPE html>
@@ -3283,6 +3425,13 @@ def stage_render_hall_of_fame():
         by the lower bound of a shrinkage-adjusted 95% interval; lead time is reported separately.
     </p>
     <p class="method">
+        The score ranges from -1 (every resolved forecast was false) to +1 (every resolved forecast was
+        true), averaging each forecaster's outcome scores and pulling small samples toward the corpus-wide
+        average (Bayesian shrinkage), so one lucky or unlucky call moves it less than a long track record
+        does. Rankings use the lower bound of a 95% interval on that score, not the score itself, so a
+        forecaster needs both a good average and enough resolved forecasts to rank highly.
+    </p>
+    <p class="method">
         Eligibility requires at least five resolved forecast units across three articles and three topics.
         Multiple claims by one person in the same article and topic count as one unit. Repeated dated
         snapshots are deduplicated by claim identity.
@@ -3303,7 +3452,7 @@ def stage_render_hall_of_fame():
 
     page_html += "<h2>Provisional track records</h2>"
     if provisional_users:
-        page_html += "<table><thead><tr><th>User</th><th>Estimate</th><th>95% interval</th><th>Units</th><th>Articles</th><th>Topics</th></tr></thead><tbody>"
+        page_html += "<table><thead><tr><th>User</th><th>Score (-1 to +1)</th><th>95% interval</th><th>Units</th><th>Articles</th><th>Topics</th></tr></thead><tbody>"
         for user in provisional_users:
             username = html.escape(user["username"])
             user_url = "https://news.ycombinator.com/user?id=" + urllib.parse.quote(user["username"])
@@ -3382,6 +3531,10 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
     claims = aggregate.get("claims", [])
     insights = aggregate.get("insights", [])
     resolved_claims = [claim for claim in claims if claim.get("score") is not None]
+    already_decided_claims = [
+        claim for claim in claims if claim.get("research_status") == "already_decided"
+    ]
+    eligible_forecasts = len(claims) - len(already_decided_claims)
     sufficient_claims = [
         claim for claim in claims if claim.get("research_status") == "sufficient"
     ]
@@ -3423,7 +3576,7 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
     )
     write_json(data_dir / "cost.json", usage)
     totals = usage["totals"]
-    resolution_rate = len(resolved_claims) / len(claims) if claims else 0.0
+    resolution_rate = len(resolved_claims) / eligible_forecasts if eligible_forecasts else 0.0
 
     print("\n=== Run report ===")
     print(f"Wall-clock time: {format_duration(elapsed_seconds)}")
@@ -3435,7 +3588,8 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
     )
     print(
         f"Coverage: {story_count} stories, {len(claims)} forecasts, "
-        f"{len(resolved_claims)} resolved ({resolution_rate:.1%}), {len(insights)} "
+        f"{len(resolved_claims)} resolved ({resolution_rate:.1%} of eligible), "
+        f"{len(already_decided_claims)} already-decided excluded, {len(insights)} "
         f"insight{'s' if len(insights) != 1 else ''}"
     )
     print(
@@ -3450,7 +3604,11 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
         f"Forecasters: {len(user_stats)} with resolved records, "
         f"{len(eligible_users)} leaderboard-eligible"
     )
-    print("\nLeaderboard (qualified)")
+    print(
+        "\nLeaderboard (qualified) -- score: -1 (all resolved forecasts false) to "
+        "+1 (all true), shrunk toward the corpus average by sample size; "
+        "[low, high] is the 95% interval used to rank"
+    )
     if eligible_users:
         for rank, user in enumerate(eligible_users[:10], start=1):
             print(
@@ -3480,6 +3638,7 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
         "comment_only_stories": comment_only_stories,
         "forecasts": len(claims),
         "resolved": len(resolved_claims),
+        "already_decided": len(already_decided_claims),
         "eligible_forecasters": len(eligible_users),
         "usage": usage,
     }
@@ -3510,6 +3669,9 @@ def comparison_snapshot(data_dir: Path) -> dict:
             evidence_warning_count += len(read_json(evidence_file).get("warnings", []))
     resolved = [claim for claim in claims if claim.get("score") is not None]
     sufficient = [claim for claim in claims if claim.get("research_status") == "sufficient"]
+    already_decided = [
+        claim for claim in claims if claim.get("research_status") == "already_decided"
+    ]
     adjudicated = [claim for claim in claims if claim.get("decision_source") == "adjudication"]
     citations = [
         source.get("url")
@@ -3528,6 +3690,7 @@ def comparison_snapshot(data_dir: Path) -> dict:
         "insights": len(insights),
         "resolved": len(resolved),
         "sufficient": len(sufficient),
+        "already_decided": len(already_decided),
         "citations": len(citations),
         "unique_citations": len(set(citations)),
         "adjudicated": len(adjudicated),
@@ -3563,14 +3726,13 @@ def stage_compare(target_date: str) -> dict:
     shared_ids = baseline["claim_ids"] & candidate["claim_ids"]
     union_ids = baseline["claim_ids"] | candidate["claim_ids"]
     shared_resolved = []
-    shared_sufficient = []
+    shared_evidence_status = []
     for claim_id in shared_ids:
         baseline_claim = baseline["claims_by_id"][claim_id]
         candidate_claim = candidate["claims_by_id"][claim_id]
-        if baseline_claim.get("research_status") == "sufficient" or candidate_claim.get("research_status") == "sufficient":
-            shared_sufficient.append(
-                baseline_claim.get("research_status") == candidate_claim.get("research_status")
-            )
+        shared_evidence_status.append(
+            baseline_claim.get("research_status") == candidate_claim.get("research_status")
+        )
         if baseline_claim.get("score") is not None and candidate_claim.get("score") is not None:
             shared_resolved.append((baseline_claim, candidate_claim))
 
@@ -3609,7 +3771,8 @@ def stage_compare(target_date: str) -> dict:
             "outcome_agreement": outcome_agreement,
             "mean_absolute_score_delta": mean_score_delta,
             "evidence_status_agreement": (
-                sum(shared_sufficient) / len(shared_sufficient) if shared_sufficient else None
+                sum(shared_evidence_status) / len(shared_evidence_status)
+                if shared_evidence_status else None
             ),
             "top_10_leader_overlap": len(set(baseline_top) & set(candidate_top)),
             "baseline_top_10": baseline_top,
