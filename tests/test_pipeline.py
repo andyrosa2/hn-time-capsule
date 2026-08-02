@@ -1,8 +1,9 @@
+import io
 import json
 import os
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
@@ -216,8 +217,36 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(result["insights"], [])
         self.assertIn("Skipped invalid insight", result["warnings"][0])
 
+    def test_extraction_fallback_skips_only_invalid_claims(self):
+        payload = extraction_payload()
+        payload["claims"].append({
+            **payload["claims"][0],
+            "comment_id": "invented",
+            "claim": "An unverifiable forecast.",
+        })
+
+        result = pipeline.validate_extraction(
+            payload, sample_comments(), sample_article(), allow_invalid_claims=True
+        )
+
+        self.assertEqual(len(result["claims"]), 1)
+        self.assertIn("Skipped invalid claim", result["warnings"][0])
+
 
 class EvidenceAndJudgmentTests(unittest.TestCase):
+    def test_evidence_recovery_fills_omitted_claim_as_insufficient(self):
+        claims = [validated_claim(), {**validated_claim(), "claim_id": "comment-2:missing"}]
+        payload = evidence_payload(claims[0]["claim_id"])
+
+        result = pipeline.validate_evidence(
+            payload, claims, date(2026, 1, 1), consulted_sources(), fill_missing=True
+        )
+
+        missing = next(item for item in result["claims"] if item["claim_id"] == "comment-2:missing")
+        self.assertEqual(missing["research_status"], "insufficient")
+        self.assertEqual(missing["sources"], [])
+        self.assertIn("Filled omitted evidence claim", result["warnings"][0])
+
     def test_api_usage_cost_includes_cache_writes_and_web_searches(self):
         record = pipeline.api_usage_record({
             "id": "response-1",
@@ -497,6 +526,27 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
 
 
 class RankingAndLifecycleTests(unittest.TestCase):
+    def test_search_uses_independent_worker_limit_and_reports_progress(self):
+        class EmptySearchResponse:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"hits": [], "nbPages": 1}
+
+        output = io.StringIO()
+        with patch("pipeline.SEARCH_TERMS", ("ai",)), patch(
+            "pipeline.requests.get", return_value=EmptySearchResponse()
+        ) as request, redirect_stdout(output):
+            result = pipeline.search_hn_stories(pipeline.SEARCH_START_DATE, max_workers=40)
+
+        self.assertEqual(result, [])
+        self.assertEqual(request.call_count, 1)
+        self.assertIn("Discovery plan: 1 monthly windows x 1 terms = 1 queries with 40 workers", output.getvalue())
+        self.assertIn("[discovery 1/1]", output.getvalue())
+        self.assertIn("[discovery done 1/1]", output.getvalue())
+        self.assertIn("Discovery complete: 0 unique candidates from 1 pages", output.getvalue())
+
     def test_search_uses_narrow_ai_terms(self):
         self.assertEqual(pipeline.SEARCH_TERMS, (
             "ai",
@@ -573,7 +623,7 @@ class RankingAndLifecycleTests(unittest.TestCase):
                 "pipeline.search_hn_stories", return_value=[]
             ) as search:
                 pipeline.stage_fetch("2020-02-14", limit=0)
-                search.assert_called_once_with(date(2020, 2, 14))
+                search.assert_called_once_with(date(2020, 2, 14), 40)
 
             self.assertEqual(
                 pipeline.read_json(data_dir / "search.json"),
@@ -671,6 +721,50 @@ class RankingAndLifecycleTests(unittest.TestCase):
             self.assertIn("95% interval", report)
             self.assertNotIn("age-weighted", report)
             self.assertNotIn("Final grades", report)
+
+    def test_run_report_includes_leaderboard_time_cost_and_coverage(self):
+        claims = [
+            ranking_claim(index, f"article-{(index - 1) % 3}", category)
+            for index, category in enumerate(
+                ("capabilities", "adoption", "labor", "safety", "governance"),
+                start=1,
+            )
+        ]
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            data_dir = root / "data" / "2020-02-14"
+            data_dir.mkdir(parents=True)
+            pipeline.write_json(data_dir / "all_claims.json", {
+                "schema_version": pipeline.SCHEMA_VERSION,
+                "evaluation_as_of": "2026-01-01",
+                "claims": claims,
+                "insights": [{"insight_id": "insight-1"}],
+            })
+            for article_id in {claim["article_id"] for claim in claims}:
+                article_dir = data_dir / article_id
+                article_dir.mkdir()
+                pipeline.write_json(article_dir / "meta.json", {"item_id": article_id})
+            usage = pipeline.api_usage_record({
+                "id": "response-1",
+                "model": "gpt-5.6-luna",
+                "service_tier": "default",
+                "usage": {"input_tokens": 1000, "output_tokens": 100},
+                "output": [{"type": "web_search_call"}],
+            }, {"stage": "research"})
+            pipeline.append_api_usage(data_dir / "api_usage.jsonl", usage)
+
+            output = io.StringIO()
+            with working_directory(root), redirect_stdout(output):
+                result = pipeline.stage_run_report("2020-02-14", 65.4)
+
+            report = output.getvalue()
+            self.assertIn("Wall-clock time: 1m 05s", report)
+            self.assertIn("Estimated API cost: $0.010320", report)
+            self.assertIn("Coverage: 3 stories, 5 forecasts, 5 resolved (100.0%), 1 insight", report)
+            self.assertIn("Leaderboard (qualified)", report)
+            self.assertIn("1. forecaster", report)
+            self.assertEqual(result["eligible_forecasters"], 1)
+            self.assertTrue((data_dir / "cost.json").exists())
 
 
 if __name__ == "__main__":

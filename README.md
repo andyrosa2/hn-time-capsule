@@ -65,7 +65,11 @@ uv run python pipeline.py judge --model gpt-5-mini --adjudicator-model gpt-5.6-l
 ```
 
 `extract`, `research`, and `judge` make paid API calls. A full uncapped corpus can be expensive; use `--limit` while developing. Limited fetches are round-robin stratified across publication years and inferred topics rather than simply taking the most popular stories.
-Analysis stages run up to 40 articles concurrently by default; use `--workers` to lower concurrency for stricter API quotas.
+Analysis stages run up to 40 articles concurrently by default; use `--analysis-workers` to lower concurrency for stricter API quotas.
+HN story discovery and selected article/comment fetching have an independent 40-worker default controlled by `--fetch-workers`.
+Prompt generation uses the analysis worker limit, and each story's independent grader calls run concurrently before any required adjudication.
+After an `all` run, the terminal prints a consolidated report with wall-clock time, estimated cost, API and web-search usage, story and forecast coverage, resolution and evidence metrics, adjudications, and the qualified leaderboard. When nobody qualifies, it shows the leading provisional records instead.
+Long-running stages also stream detailed progress: every serial HN discovery request and response, every story fetch, and every analysis job start and completion. Paid-stage completion lines include cumulative API responses, web searches, estimated cost, and elapsed time. Run Python unbuffered (`python -u`) when output is being redirected or captured.
 
 ## Data Directory Structure
 

@@ -437,11 +437,12 @@ def stratified_articles(articles: list[Article], limit: int) -> list[Article]:
     return sorted(selected, key=lambda article: article.rank)
 
 
-def search_hn_stories(end_date: date = SEARCH_END_DATE) -> list[Article]:
+def search_hn_stories(end_date: date = SEARCH_END_DATE, max_workers: int = 40) -> list[Article]:
     """Search HN story titles for AI terms in the five years ending one year after GPT-2."""
-    stories = {}
-    month_start = SEARCH_START_DATE
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
+    jobs = []
+    month_start = SEARCH_START_DATE
     while month_start <= end_date:
         if month_start.month == 12:
             next_month = date(month_start.year + 1, 1, 1)
@@ -454,50 +455,99 @@ def search_hn_stories(end_date: date = SEARCH_END_DATE) -> list[Article]:
         end_timestamp = int(datetime.combine(window_end, datetime.min.time(), tzinfo=timezone.utc).timestamp())
         if next_month > end_date:
             end_timestamp += 86400
-
         for term in SEARCH_TERMS:
-            page = 0
-            while True:
-                response = requests.get(
-                    "https://hn.algolia.com/api/v1/search_by_date",
-                    params={
-                        "query": term,
-                        "tags": "story",
-                        "restrictSearchableAttributes": "title",
-                        "numericFilters": f"created_at_i>={start_timestamp},created_at_i<{end_timestamp}",
-                        "hitsPerPage": 100,
-                        "page": page,
-                    },
-                    timeout=30,
-                )
-                response.raise_for_status()
-                result = response.json()
-
-                for hit in result.get("hits", []):
-                    title = hit.get("title") or ""
-                    comment_count = hit.get("num_comments") or 0
-                    if not AI_TITLE_PATTERN.search(title) or comment_count == 0:
-                        continue
-                    item_id = str(hit["objectID"])
-                    hn_url = f"https://news.ycombinator.com/item?id={item_id}"
-                    stories[item_id] = Article(
-                        rank=0,
-                        title=title,
-                        url=hit.get("url") or hn_url,
-                        hn_url=hn_url,
-                        points=hit.get("points") or 0,
-                        author=hit.get("author") or "[deleted]",
-                        comment_count=comment_count,
-                        item_id=item_id,
-                        published_at=hit.get("created_at") or "",
-                        topic=infer_story_topic(title),
-                    )
-
-                page += 1
-                if page >= result.get("nbPages", 0):
-                    break
-
+            jobs.append((len(jobs) + 1, window_start, window_end, start_timestamp, end_timestamp, term))
         month_start = next_month
+
+    started_at = time.perf_counter()
+    print(
+        f"Discovery plan: {len(jobs) // len(SEARCH_TERMS)} monthly windows x "
+        f"{len(SEARCH_TERMS)} terms = {len(jobs)} queries with {max_workers} workers",
+        flush=True,
+    )
+
+    def search_job(job):
+        query_number, window_start, window_end, start_timestamp, end_timestamp, term = job
+        hits = []
+        page = 0
+        while True:
+            request_started_at = time.perf_counter()
+            print(
+                f"[discovery {query_number}/{len(jobs)}] "
+                f"window={window_start.isoformat()}..{window_end.isoformat()} "
+                f"term={term!r} page={page + 1} requesting...",
+                flush=True,
+            )
+            response = requests.get(
+                "https://hn.algolia.com/api/v1/search_by_date",
+                params={
+                    "query": term,
+                    "tags": "story",
+                    "restrictSearchableAttributes": "title",
+                    "numericFilters": f"created_at_i>={start_timestamp},created_at_i<{end_timestamp}",
+                    "hitsPerPage": 100,
+                    "page": page,
+                },
+                timeout=30,
+            )
+            response.raise_for_status()
+            result = response.json()
+            page_hits = result.get("hits", [])
+            hits.extend(page_hits)
+            page += 1
+            print(
+                f"[discovery {query_number}/{len(jobs)}] received "
+                f"hits={len(page_hits)} pages={page}/{result.get('nbPages', 0)} "
+                f"request={time.perf_counter() - request_started_at:.1f}s "
+                f"elapsed={format_duration(time.perf_counter() - started_at)}",
+                flush=True,
+            )
+            if page >= result.get("nbPages", 0):
+                return query_number, hits, page
+
+    results = {}
+    candidate_ids = set()
+    pages_fetched = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(search_job, job) for job in jobs]
+        for completed, future in enumerate(as_completed(futures), start=1):
+            query_number, hits, page_count = future.result()
+            results[query_number] = hits
+            pages_fetched += page_count
+            candidate_ids.update(
+                str(hit["objectID"])
+                for hit in hits
+                if AI_TITLE_PATTERN.search(hit.get("title") or "")
+                and (hit.get("num_comments") or 0) > 0
+            )
+            print(
+                f"[discovery done {completed}/{len(jobs)}] query={query_number} "
+                f"candidates={len(candidate_ids)} pages={pages_fetched} "
+                f"elapsed={format_duration(time.perf_counter() - started_at)}",
+                flush=True,
+            )
+
+    stories = {}
+    for query_number in sorted(results):
+        for hit in results[query_number]:
+            title = hit.get("title") or ""
+            comment_count = hit.get("num_comments") or 0
+            if not AI_TITLE_PATTERN.search(title) or comment_count == 0:
+                continue
+            item_id = str(hit["objectID"])
+            hn_url = f"https://news.ycombinator.com/item?id={item_id}"
+            stories[item_id] = Article(
+                rank=0,
+                title=title,
+                url=hit.get("url") or hn_url,
+                hn_url=hn_url,
+                points=hit.get("points") or 0,
+                author=hit.get("author") or "[deleted]",
+                comment_count=comment_count,
+                item_id=item_id,
+                published_at=hit.get("created_at") or "",
+                topic=infer_story_topic(title),
+            )
 
     articles = sorted(
         stories.values(),
@@ -505,6 +555,11 @@ def search_hn_stories(end_date: date = SEARCH_END_DATE) -> list[Article]:
     )
     for rank, article in enumerate(articles, start=1):
         article.rank = rank
+    print(
+        f"Discovery complete: {len(articles)} unique candidates from {pages_fetched} pages "
+        f"in {format_duration(time.perf_counter() - started_at)}",
+        flush=True,
+    )
     return articles
 
 
@@ -753,7 +808,8 @@ def _validated_comment_reference(
 
 
 def validate_extraction(payload: dict, comments: list[Comment], article: Article,
-                        allow_invalid_insights: bool = False) -> dict:
+                        allow_invalid_insights: bool = False,
+                        allow_invalid_claims: bool = False) -> dict:
     """Join model output to source identities and reject hallucinated records."""
     if not isinstance(payload, dict):
         raise ValueError("Extraction must be a JSON object")
@@ -765,15 +821,22 @@ def validate_extraction(payload: dict, comments: list[Comment], article: Article
     comments_by_id = comment_index(comments)
     claims = []
     seen_claim_ids = set()
+    warnings = []
     for raw in payload.get("claims", []):
-        comment, quote = _validated_comment_reference(raw, comments_by_id)
-        claim = normalize_text(str(raw.get("claim", "")))
-        category = raw.get("category")
-        if not claim or category not in FORECAST_CATEGORIES:
-            raise ValueError(f"Invalid claim for comment_id {comment.id}")
-        claim_id = stable_claim_id(comment.id, quote)
-        if claim_id in seen_claim_ids:
-            raise ValueError(f"Duplicate extracted claim: {claim_id}")
+        try:
+            comment, quote = _validated_comment_reference(raw, comments_by_id)
+            claim = normalize_text(str(raw.get("claim", "")))
+            category = raw.get("category")
+            if not claim or category not in FORECAST_CATEGORIES:
+                raise ValueError(f"Invalid claim for comment_id {comment.id}")
+            claim_id = stable_claim_id(comment.id, quote)
+            if claim_id in seen_claim_ids:
+                raise ValueError(f"Duplicate extracted claim: {claim_id}")
+        except ValueError as exc:
+            if not allow_invalid_claims:
+                raise
+            warnings.append(f"Skipped invalid claim: {exc}")
+            continue
         seen_claim_ids.add(claim_id)
         claims.append({
             "claim_id": claim_id,
@@ -788,7 +851,6 @@ def validate_extraction(payload: dict, comments: list[Comment], article: Article
 
     insights = []
     seen_insight_ids = set()
-    warnings = []
     for raw in payload.get("insights", []):
         try:
             comment, quote = _validated_comment_reference(raw, comments_by_id)
@@ -963,11 +1025,22 @@ def repair_unique_record_ids(records: list[dict], expected_ids: set[str]) -> tup
 
 
 def validate_evidence(payload: dict, claims: list[dict], as_of: date,
-                      consulted_sources: list[dict]) -> dict:
+                      consulted_sources: list[dict], fill_missing: bool = False) -> dict:
     """Validate evidence coverage, search provenance, independence, and cutoff."""
     records = payload.get("claims", []) if isinstance(payload, dict) else []
     expected_ids = {claim["claim_id"] for claim in claims}
     records, warnings = repair_unique_record_ids(records, expected_ids)
+    if fill_missing:
+        present_ids = {str(record.get("claim_id", "")) for record in records}
+        for claim_id in sorted(expected_ids - present_ids):
+            records.append({
+                "claim_id": claim_id,
+                "research_status": "insufficient",
+                "outcome_summary": "The research response omitted this forecast.",
+                "resolution_date": None,
+                "sources": [],
+            })
+            warnings.append(f"Filled omitted evidence claim {claim_id!r} as insufficient")
     _validate_exact_ids(records, expected_ids, "evidence")
     consulted_urls = {
         fingerprint
@@ -1375,26 +1448,58 @@ def update_run_manifest(data_dir: Path, **updates) -> None:
     write_json(manifest_file, manifest)
 
 
-def run_article_jobs(jobs: list[tuple], worker, max_workers: int, label: str) -> None:
+def run_article_jobs(jobs: list[tuple], worker, max_workers: int, label: str,
+                     usage_log: Path | None = None) -> None:
     """Run independent article jobs and fail the stage if any article fails."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     failures = []
+    started_at = time.perf_counter()
+
+    def tracked_worker(job_number, job):
+        article = job[1]
+        print(
+            f"[{label.lower()} start {job_number}/{len(jobs)}] "
+            f"{article.item_id}: {article.title[:70]}",
+            flush=True,
+        )
+        return worker(job)
+
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(worker, job): job for job in jobs}
-        for future in as_completed(futures):
+        futures = {
+            executor.submit(tracked_worker, job_number, job): job
+            for job_number, job in enumerate(jobs, start=1)
+        }
+        for completed, future in enumerate(as_completed(futures), start=1):
             article = futures[future][1]
             try:
                 detail = future.result()
-                print(f"  {article.item_id}: {article.title[:50]}... {detail}")
+                progress = (
+                    f"[{label.lower()} done {completed}/{len(jobs)}] {article.item_id}: "
+                    f"{detail}; elapsed={format_duration(time.perf_counter() - started_at)}"
+                )
+                if usage_log is not None:
+                    with API_USAGE_LOCK:
+                        totals = summarize_api_usage(usage_log)["totals"]
+                    progress += (
+                        f"; api_responses={totals['responses']} "
+                        f"web_searches={totals['web_search_calls']} "
+                        f"cost=${totals['estimated_cost_usd']:.6f}"
+                    )
+                print(progress, flush=True)
             except Exception as exc:
                 failures.append((article.item_id, str(exc)))
-                print(f"  {article.item_id}: {article.title[:50]}... Error: {exc}")
+                print(
+                    f"[{label.lower()} failed {completed}/{len(jobs)}] {article.item_id}: "
+                    f"{type(exc).__name__}: {exc}; "
+                    f"elapsed={format_duration(time.perf_counter() - started_at)}",
+                    flush=True,
+                )
     if failures:
         raise RuntimeError(f"{label} failed for {len(failures)} article(s): {failures}")
 
 
-def stage_fetch(target_date: str, limit: int | None = None):
+def stage_fetch(target_date: str, limit: int | None = None, search_workers: int = 40):
     """Stage 1: Search historical AI stories and fetch their article data."""
     data_dir = get_data_dir(target_date)
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -1419,7 +1524,7 @@ def stage_fetch(target_date: str, limit: int | None = None):
     else:
         if frontpage_file.exists():
             print("Refreshing story index because its search metadata is missing or stale")
-        articles = search_hn_stories(target)
+        articles = search_hn_stories(target, search_workers)
         with open(frontpage_file, 'w', encoding="utf-8") as f:
             json.dump([asdict(a) for a in articles], f, indent=2)
         write_json(search_manifest_file, expected_search_metadata)
@@ -1430,7 +1535,8 @@ def stage_fetch(target_date: str, limit: int | None = None):
 
     print(f"\nFetching data for {len(articles)} articles...")
 
-    for article in articles:
+    def fetch_one(job):
+        article_dir, article = job
         article_dir = data_dir / article.item_id
         article_dir.mkdir(exist_ok=True)
 
@@ -1449,7 +1555,6 @@ def stage_fetch(target_date: str, limit: int | None = None):
             else:
                 with open(article_file, 'w', encoding="utf-8") as f:
                     f.write(text)
-            time.sleep(0.5)  # Be nice
 
         # Fetch comments
         comments_file = article_dir / "comments.json"
@@ -1461,14 +1566,18 @@ def stage_fetch(target_date: str, limit: int | None = None):
             comments = fetch_comments(article.item_id)
             with open(comments_file, 'w', encoding="utf-8") as f:
                 json.dump([c.to_dict() for c in comments], f, indent=2)
-            time.sleep(0.2)  # Be nice
+        return "article and comments cached"
+
+    jobs = [(data_dir / article.item_id, article) for article in articles]
+    run_article_jobs(jobs, fetch_one, search_workers, "Fetch")
 
     print(f"\nFetch complete. Data saved to {data_dir}")
 
 
-def stage_prompt(target_date: str):
+def stage_prompt(target_date: str, max_workers: int = 40):
     """Stage 2: Generate identity-blind extraction prompts."""
     data_dir = get_data_dir(target_date)
+    jobs = []
 
     for article_dir in sorted(data_dir.iterdir()):
         if not article_dir.is_dir():
@@ -1481,6 +1590,11 @@ def stage_prompt(target_date: str):
             continue
 
         article = Article(**read_json(meta_file))
+        jobs.append((article_dir, article))
+
+    def prompt_one(job):
+        article_dir, article = job
+        prompt_file = article_dir / "extraction_prompt.md"
 
         # Load article content
         article_file = article_dir / "article.txt"
@@ -1502,9 +1616,9 @@ def stage_prompt(target_date: str):
         prompt = generate_prompt(article, article_text, article_error, comments)
         with open(prompt_file, 'w', encoding="utf-8") as f:
             f.write(prompt)
+        return f"prompt generated ({len(prompt):,} characters)"
 
-        print(f"Generated prompt for {article.item_id}: {article.title[:50]}...")
-
+    run_article_jobs(jobs, prompt_one, max_workers, "Prompt")
     print(f"\nPrompts generated in {data_dir}")
 
 
@@ -1517,6 +1631,7 @@ def stage_extract(target_date: str, model: str = "gpt-5.6-luna", max_workers: in
     client = OpenAI()
     data_dir = get_data_dir(target_date)
     usage_log = data_dir / "api_usage.jsonl"
+    prior_responses = latest_api_usage_records(usage_log, "extract", model)
     jobs = []
     for article_dir in sorted(data_dir.iterdir()):
         if not article_dir.is_dir():
@@ -1549,6 +1664,30 @@ def stage_extract(target_date: str, model: str = "gpt-5.6-luna", max_workers: in
         comments = load_article_comments(article_dir)
         attempt_prompt = prompt
         api_attempts = []
+        prior_usage = prior_responses.get(article.item_id)
+        if prior_usage:
+            try:
+                payload, api_metadata = retrieve_structured_response(
+                    client, prior_usage, model, include_web_sources=False
+                )
+                extraction = validate_extraction(
+                    payload, comments, article,
+                    allow_invalid_insights=True,
+                    allow_invalid_claims=True,
+                )
+                api_attempts.append(api_metadata)
+                extraction["_meta"] = {
+                    **api_metadata,
+                    **expected_metadata,
+                    "api_attempts": api_attempts,
+                }
+                write_json(article_dir / "extraction.json", extraction)
+                return (
+                    f"{len(extraction['claims'])} forecasts, "
+                    f"{len(extraction['insights'])} insights (recovered)"
+                )
+            except Exception:
+                pass
         for attempt in range(2):
             payload, api_metadata = run_structured_response(
                 client, model, attempt_prompt, CLAIM_EXTRACTION_SCHEMA, "forecast_extraction",
@@ -1567,7 +1706,9 @@ def stage_extract(target_date: str, model: str = "gpt-5.6-luna", max_workers: in
             except ValueError as exc:
                 if attempt == 1:
                     extraction = validate_extraction(
-                        payload, comments, article, allow_invalid_insights=True
+                        payload, comments, article,
+                        allow_invalid_insights=True,
+                        allow_invalid_claims=True,
                     )
                     break
                 attempt_prompt = build_extraction_repair_prompt(prompt, payload, exc)
@@ -1579,7 +1720,7 @@ def stage_extract(target_date: str, model: str = "gpt-5.6-luna", max_workers: in
         write_json(article_dir / "extraction.json", extraction)
         return f"{len(extraction['claims'])} forecasts, {len(extraction['insights'])} insights"
 
-    run_article_jobs(jobs, extract_one, max_workers, "Extraction")
+    run_article_jobs(jobs, extract_one, max_workers, "Extraction", usage_log)
     update_run_manifest(
         data_dir,
         extraction_model=model,
@@ -1639,7 +1780,8 @@ def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: i
                         client, prior_usage, model
                     )
                     evidence = validate_evidence(
-                        payload, claims, evaluation_date, api_metadata["consulted_sources"]
+                        payload, claims, evaluation_date, api_metadata["consulted_sources"],
+                        fill_missing=True,
                     )
                 except Exception as exc:
                     recovery_error = f"{type(exc).__name__}: {exc}"
@@ -1682,7 +1824,7 @@ def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: i
         source_count = sum(len(item["sources"]) for item in evidence["claims"])
         return f"{source_count} cited sources"
 
-    run_article_jobs(jobs, research_one, max_workers, "Research")
+    run_article_jobs(jobs, research_one, max_workers, "Research", usage_log)
     update_run_manifest(
         data_dir,
         research_model=model,
@@ -1739,6 +1881,7 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
     evaluation_date = as_of or date.today()
     adjudicator = adjudicator_model or model
     grader_models = [model] * graders
+    judgment_slots = threading.Semaphore(max_workers)
     jobs = []
     for article_dir in sorted(data_dir.iterdir()):
         if not article_dir.is_dir() or not (article_dir / "evidence.json").exists():
@@ -1813,12 +1956,13 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
             except Exception as exc:
                 recovery_error = f"{type(exc).__name__}: {exc}"
 
-        payload, api_metadata = run_structured_response(
-            client, response_model, response_prompt, JUDGMENT_SCHEMA,
-            "forecast_adjudication" if role == "adjudicator" else "forecast_judgments",
-            usage_log=usage_log,
-            usage_context=usage_context,
-        )
+        with judgment_slots:
+            payload, api_metadata = run_structured_response(
+                client, response_model, response_prompt, JUDGMENT_SCHEMA,
+                "forecast_adjudication" if role == "adjudicator" else "forecast_judgments",
+                usage_log=usage_log,
+                usage_context=usage_context,
+            )
         result = validate_judgments(payload, response_claims, evaluation_date)
         _enforce_evidence_status(result, response_evidence)
         api_metadata["input_sha256"] = input_sha256
@@ -1827,6 +1971,8 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
         return result, api_metadata
 
     def judge_one(job):
+        from concurrent.futures import ThreadPoolExecutor
+
         (
             article_dir, article, extraction, evidence, gradable_claims,
             gradable_evidence, prompt, expected_metadata,
@@ -1835,7 +1981,8 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
         grader_results = []
         grader_metadata = []
         if claims:
-            for grader_index, grader_model in enumerate(grader_models, start=1):
+            def grade_one(grader_job):
+                grader_index, grader_model = grader_job
                 if gradable_claims:
                     graded, api_metadata = run_judgment_response(
                         article.item_id, grader_model, prompt, gradable_claims,
@@ -1845,8 +1992,14 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
                     graded = {"judgments": []}
                     api_metadata = None
                 result = complete_grader_judgments(graded, claims, evidence)
-                grader_results.append(result)
-                grader_metadata.append(api_metadata)
+                return grader_index, result, api_metadata
+
+            with ThreadPoolExecutor(max_workers=graders) as grader_executor:
+                completed_graders = sorted(grader_executor.map(
+                    grade_one, enumerate(grader_models, start=1)
+                ))
+            grader_results = [result for _, result, _ in completed_graders]
+            grader_metadata = [metadata for _, _, metadata in completed_graders]
 
             grader_maps = [
                 {item["claim_id"]: item["outcome"] for item in result["judgments"]}
@@ -1904,7 +2057,7 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
         write_json(article_dir / "judgments.json", result)
         return f"{len(consensus)} claims, {len(disputed_ids)} adjudicated"
 
-    run_article_jobs(jobs, judge_one, max_workers, "Judging")
+    run_article_jobs(jobs, judge_one, max_workers, "Judging", usage_log)
     update_run_manifest(
         data_dir,
         grader_models=grader_models,
@@ -2871,6 +3024,104 @@ def stage_cost(target_date: str) -> dict:
         )
     return summary
 
+
+def format_duration(elapsed_seconds: float) -> str:
+    """Format wall-clock seconds for compact terminal reporting."""
+    total_seconds = max(0, round(elapsed_seconds))
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {seconds:02d}s"
+    if minutes:
+        return f"{minutes}m {seconds:02d}s"
+    return f"{seconds}s"
+
+
+def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
+    """Print high-signal coverage, cost, and leaderboard results after a full run."""
+    data_dir = get_data_dir(target_date)
+    aggregate = read_json(data_dir / "all_claims.json")
+    claims = aggregate.get("claims", [])
+    insights = aggregate.get("insights", [])
+    resolved_claims = [claim for claim in claims if claim.get("score") is not None]
+    sufficient_claims = [
+        claim for claim in claims if claim.get("research_status") == "sufficient"
+    ]
+    adjudicated_claims = [
+        claim for claim in claims if claim.get("decision_source") == "adjudication"
+    ]
+    source_urls = {
+        source.get("url")
+        for claim in claims
+        for source in claim.get("sources", [])
+        if source.get("url")
+    }
+    story_count = sum(
+        article_dir.is_dir() and (article_dir / "meta.json").exists()
+        for article_dir in data_dir.iterdir()
+    )
+    user_stats = compute_user_stats(claims)
+    eligible_users = [user for user in user_stats if user["eligible"]]
+    provisional_users = [user for user in user_stats if not user["eligible"]]
+    usage = summarize_api_usage(
+        data_dir / "api_usage.jsonl", data_dir / "unmetered_api_usage.json"
+    )
+    write_json(data_dir / "cost.json", usage)
+    totals = usage["totals"]
+    resolution_rate = len(resolved_claims) / len(claims) if claims else 0.0
+
+    print("\n=== Run report ===")
+    print(f"Wall-clock time: {format_duration(elapsed_seconds)}")
+    print(f"Estimated API cost: ${totals['estimated_cost_usd']:.6f}")
+    print(
+        f"API usage: {totals['responses']} responses, {totals['web_search_calls']} web searches, "
+        f"{totals['input_tokens']:,} input tokens, {totals['output_tokens']:,} output tokens "
+        f"({totals['cached_tokens']:,} cached)"
+    )
+    print(
+        f"Coverage: {story_count} stories, {len(claims)} forecasts, "
+        f"{len(resolved_claims)} resolved ({resolution_rate:.1%}), {len(insights)} "
+        f"insight{'s' if len(insights) != 1 else ''}"
+    )
+    print(
+        f"Evidence: {len(sufficient_claims)} sufficient dossiers, {len(source_urls)} unique citations, "
+        f"{len(adjudicated_claims)} adjudications"
+    )
+    print(
+        f"Forecasters: {len(user_stats)} with resolved records, "
+        f"{len(eligible_users)} leaderboard-eligible"
+    )
+    print("\nLeaderboard (qualified)")
+    if eligible_users:
+        for rank, user in enumerate(eligible_users[:10], start=1):
+            print(
+                f"  {rank:>2}. {user['username']}: {user['posterior_score']:+.3f} "
+                f"[{user['lower_bound']:+.3f}, {user['upper_bound']:+.3f}], "
+                f"{user['num_forecast_units']} units / {user['num_articles']} stories"
+            )
+    else:
+        print("  No forecaster meets the qualification thresholds.")
+        if provisional_users:
+            print("Provisional leaders")
+            for rank, user in enumerate(provisional_users[:5], start=1):
+                print(
+                    f"  {rank:>2}. {user['username']}: {user['posterior_score']:+.3f}, "
+                    f"{user['num_forecast_units']} units / {user['num_articles']} stories"
+                )
+    if totals["unpriced_responses"]:
+        print(f"Warning: {totals['unpriced_responses']} API responses could not be priced.")
+    if usage.get("unmetered"):
+        print(f"Warning: {usage['unmetered']['responses']} historical responses were unmetered.")
+    print(f"Reports: {get_output_dir(target_date) / 'index.html'} and output/hall-of-fame.html")
+    return {
+        "elapsed_seconds": elapsed_seconds,
+        "stories": story_count,
+        "forecasts": len(claims),
+        "resolved": len(resolved_claims),
+        "eligible_forecasters": len(eligible_users),
+        "usage": usage,
+    }
+
 def main():
     import argparse
 
@@ -2888,8 +3139,12 @@ def main():
     parser.add_argument("--limit", type=int, default=None, help="Limit number of articles (for testing)")
     parser.add_argument("--model", default="gpt-5.6-luna", help="OpenAI model for analysis")
     parser.add_argument(
-        "--workers", type=int, default=40,
+        "--analysis-workers", type=int, default=40,
         help="Number of parallel workers for analysis (default: 40)",
+    )
+    parser.add_argument(
+        "--fetch-workers", type=int, default=40,
+        help="Number of parallel workers for HN discovery and source fetching (default: 40)",
     )
     parser.add_argument("--graders", type=int, default=2, help="Independent graders per forecast (minimum: 2)")
     parser.add_argument("--adjudicator-model", help="Model used to adjudicate grader disagreements")
@@ -2917,8 +3172,10 @@ def main():
         parser.error("--as-of cannot be earlier than --date")
     if evaluation_date > date.today():
         parser.error("--as-of cannot be in the future")
-    if args.workers < 1:
-        parser.error("--workers must be at least 1")
+    if args.analysis_workers < 1:
+        parser.error("--analysis-workers must be at least 1")
+    if args.fetch_workers < 1:
+        parser.error("--fetch-workers must be at least 1")
     if args.graders < 2:
         parser.error("--graders must be at least 2")
 
@@ -2931,21 +3188,21 @@ def main():
     elif args.stage == "render-index":
         stage_render_index()
     elif args.stage == "fetch":
-        stage_fetch(target_date, args.limit)
+        stage_fetch(target_date, args.limit, args.fetch_workers)
     elif args.stage == "prompt":
-        stage_prompt(target_date)
+        stage_prompt(target_date, args.analysis_workers)
     elif args.stage == "extract":
-        stage_extract(target_date, args.model, args.workers)
+        stage_extract(target_date, args.model, args.analysis_workers)
     elif args.stage == "research":
-        stage_research(target_date, args.model, args.workers, evaluation_date)
+        stage_research(target_date, args.model, args.analysis_workers, evaluation_date)
     elif args.stage == "judge":
         stage_judge(
-            target_date, args.model, args.workers, args.graders,
+            target_date, args.model, args.analysis_workers, args.graders,
             args.adjudicator_model, evaluation_date,
         )
     elif args.stage == "analyze":
         stage_analyze(
-            target_date, args.model, args.workers, args.graders,
+            target_date, args.model, args.analysis_workers, args.graders,
             args.adjudicator_model, evaluation_date,
         )
     elif args.stage == "parse":
@@ -2953,14 +3210,16 @@ def main():
     elif args.stage == "render":
         stage_render(target_date)
     elif args.stage == "all":
-        stage_fetch(target_date, args.limit)
-        stage_prompt(target_date)
+        started_at = time.perf_counter()
+        stage_fetch(target_date, args.limit, args.fetch_workers)
+        stage_prompt(target_date, args.analysis_workers)
         stage_analyze(
-            target_date, args.model, args.workers, args.graders,
+            target_date, args.model, args.analysis_workers, args.graders,
             args.adjudicator_model, evaluation_date,
         )
         stage_parse(target_date)
         stage_render(target_date)
+        stage_run_report(target_date, time.perf_counter() - started_at)
 
 
 if __name__ == "__main__":
