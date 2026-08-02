@@ -2,22 +2,28 @@
 HN Time Capsule Pipeline
 
 Stages:
-1. fetch    - Fetch frontpage and articles for a given date
-2. prompt   - Generate LLM prompts for each article
-3. analyze  - Run LLM analysis on prompts
-4. parse    - Parse grades from LLM responses
-5. render   - Generate HTML summary
+1. fetch    - Search stories and fetch articles/comments
+2. prompt   - Build identity-blind extraction prompts
+3. extract  - Extract atomic forecasts without hindsight
+4. research - Build cited outcome dossiers
+5. judge    - Run independent judgments and adjudication
+6. parse    - Materialize claim-level evaluations
+7. render   - Generate HTML reports
 """
 
-import json
-import os
-import re
 import html
+import hashlib
+import json
+import math
+import re
+import threading
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
+from calendar import monthrange
 from dataclasses import dataclass, field, asdict
-from datetime import date
+from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -38,6 +44,8 @@ class Article:
     author: str
     comment_count: int
     item_id: str
+    published_at: str = ""
+    topic: str = "general"
 
 
 @dataclass
@@ -45,6 +53,7 @@ class Comment:
     id: str
     author: str
     text: str
+    created_at: str = ""
     children: list = field(default_factory=list)
 
     def to_dict(self):
@@ -52,6 +61,7 @@ class Comment:
             'id': self.id,
             'author': self.author,
             'text': self.text,
+            'created_at': self.created_at,
             'children': [c.to_dict() for c in self.children]
         }
 
@@ -61,101 +71,269 @@ class Comment:
             id=d['id'],
             author=d['author'],
             text=d['text'],
+            created_at=d.get('created_at', ''),
             children=[cls.from_dict(c) for c in d.get('children', [])]
         )
 
 
-# -----------------------------------------------------------------------------
-# HTML Parsing
-# -----------------------------------------------------------------------------
+SCHEMA_VERSION = 3
+EXTRACTION_PROMPT_VERSION = "3.2"
+EVIDENCE_PROMPT_VERSION = "3.0"
+JUDGMENT_PROMPT_VERSION = "3.1"
+MIN_RESOLVED_FORECASTS = 5
+MIN_DISTINCT_ARTICLES = 3
+MIN_DISTINCT_TOPICS = 3
+PRIOR_STRENGTH = 5.0
+LONG_CONTEXT_THRESHOLD = 272_000
+WEB_SEARCH_COST_USD = 0.01
+PRICING_VERSION = "2026-08-01"
+MODEL_PRICING = {
+    "gpt-5.6-luna": {
+        "short": {"input": 0.20, "cached": 0.02, "cache_write": 0.25, "output": 1.20},
+        "long": {"input": 0.40, "cached": 0.04, "cache_write": 0.50, "output": 1.80},
+    },
+    "gpt-5.6-terra": {
+        "short": {"input": 2.00, "cached": 0.20, "cache_write": 2.50, "output": 12.00},
+        "long": {"input": 4.00, "cached": 0.40, "cache_write": 5.00, "output": 18.00},
+    },
+    "gpt-5.6-sol": {
+        "short": {"input": 5.00, "cached": 0.50, "cache_write": 6.25, "output": 30.00},
+        "long": {"input": 10.00, "cached": 1.00, "cache_write": 12.50, "output": 45.00},
+    },
+}
+API_USAGE_LOCK = threading.Lock()
 
-class HNFrontpageParser(HTMLParser):
-    """Parse HN frontpage HTML to extract article listings."""
+FORECAST_CATEGORIES = (
+    "capabilities",
+    "adoption",
+    "economics",
+    "labor",
+    "safety",
+    "governance",
+    "hardware",
+    "robotics",
+    "media",
+    "other",
+)
 
-    def __init__(self):
-        super().__init__()
-        self.articles = []
-        self.current_article = {}
-        self.in_titleline = False
-        self.in_title_link = False
-        self.in_subline = False
-        self.in_score = False
-        self.in_user = False
-        self.in_subline_links = False
-        self.current_rank = 0
+OUTCOME_SCORES = {
+    "false": -1.0,
+    "mostly_false": -0.5,
+    "mixed": 0.0,
+    "mostly_true": 0.5,
+    "true": 1.0,
+}
 
-    def handle_starttag(self, tag, attrs):
-        attrs_dict = dict(attrs)
-        if tag == "span" and attrs_dict.get("class") == "rank":
-            self.in_titleline = True
-        if tag == "span" and attrs_dict.get("class") == "titleline":
-            self.in_titleline = True
-        if self.in_titleline and tag == "a" and "href" in attrs_dict:
-            if not self.current_article.get("title"):
-                self.current_article["url"] = attrs_dict["href"]
-                self.in_title_link = True
-        if tag == "span" and attrs_dict.get("class") == "subline":
-            self.in_subline = True
-        if self.in_subline:
-            if tag == "span" and attrs_dict.get("class") == "score":
-                self.in_score = True
-            if tag == "a" and attrs_dict.get("class") == "hnuser":
-                self.in_user = True
-            if tag == "a" and "href" in attrs_dict and "item?id=" in attrs_dict["href"]:
-                href = attrs_dict["href"]
-                item_id = href.split("item?id=")[-1]
-                self.current_article["item_id"] = item_id
-                self.current_article["hn_url"] = f"https://news.ycombinator.com/{href}"
-                self.in_subline_links = True
 
-    def handle_data(self, data):
-        data = data.strip()
-        if not data:
-            return
-        if self.in_title_link:
-            self.current_article["title"] = data
-        if self.in_score:
-            try:
-                self.current_article["points"] = int(data.split()[0])
-            except (ValueError, IndexError):
-                self.current_article["points"] = 0
-        if self.in_user:
-            self.current_article["author"] = data
-        if self.in_subline_links:
-            if "comment" in data.lower():
-                try:
-                    self.current_article["comment_count"] = int(data.split()[0])
-                except (ValueError, IndexError):
-                    self.current_article["comment_count"] = 0
-            elif data.lower() == "discuss":
-                self.current_article["comment_count"] = 0
-        if data.endswith(".") and data[:-1].isdigit():
-            self.current_rank = int(data[:-1])
-            self.current_article["rank"] = self.current_rank
+def normalize_text(value: str) -> str:
+    """Normalize whitespace for deterministic IDs and exact-quote checks."""
+    return re.sub(r"\s+", " ", value).strip()
 
-    def handle_endtag(self, tag):
-        if tag == "a":
-            self.in_title_link = False
-            self.in_user = False
-            self.in_subline_links = False
-        if tag == "span":
-            self.in_score = False
-            if self.in_titleline:
-                self.in_titleline = False
-        if tag == "tr" and self.in_subline:
-            self.in_subline = False
-            if self.current_article.get("title") and self.current_article.get("item_id"):
-                self.articles.append(Article(
-                    rank=self.current_article.get("rank", 0),
-                    title=self.current_article.get("title", ""),
-                    url=self.current_article.get("url", ""),
-                    hn_url=self.current_article.get("hn_url", ""),
-                    points=self.current_article.get("points", 0),
-                    author=self.current_article.get("author", ""),
-                    comment_count=self.current_article.get("comment_count", 0),
-                    item_id=self.current_article.get("item_id", ""),
-                ))
-            self.current_article = {}
+
+def source_spans(value: str) -> list[str]:
+    """Split source text into stable sentence-like spans for model selection."""
+    normalized = normalize_text(value)
+    if not normalized:
+        return []
+    return [
+        span for span in re.split(r"(?<=[.!?;:])\s+(?=\S)", normalized)
+        if span
+    ]
+
+
+def text_digest(value: str) -> str:
+    """Hash an exact paid-stage input for cache invalidation."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def stable_claim_id(comment_id: str, quote: str) -> str:
+    """Build a source-derived identity that survives model paraphrase changes."""
+    digest = text_digest(normalize_text(quote).casefold())[:16]
+    return f"{comment_id}:{digest}"
+
+
+def canonical_url(value: str) -> str:
+    """Normalize a web URL for citation membership and duplicate checks."""
+    parsed = urllib.parse.urlsplit(normalize_text(value))
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(f"Invalid URL: {value!r}")
+    path = parsed.path.rstrip("/") or "/"
+    return urllib.parse.urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), path, parsed.query, ""))
+
+
+def source_url_key(value: str) -> tuple[str, str, str]:
+    """Match equivalent HTTP source URLs across scheme and www redirects."""
+    parsed = urllib.parse.urlsplit(canonical_url(value))
+    hostname = (parsed.hostname or "").casefold().removeprefix("www.")
+    port = f":{parsed.port}" if parsed.port else ""
+    return f"{hostname}{port}", parsed.path, parsed.query
+
+
+def source_url_fingerprints(value: str) -> set[tuple[str, ...]]:
+    """Build strict URL keys plus host-scoped stable content identifiers."""
+    hostname, path, query = source_url_key(value)
+    fingerprints = {("url", hostname, path, query)}
+    content_ids = re.findall(r"(?i)(?<![0-9a-f])[0-9a-f]{16,}(?![0-9a-f])", path)
+    fingerprints.update(("content-id", hostname, content_id.casefold()) for content_id in content_ids)
+    return fingerprints
+
+
+def source_url_was_consulted(value: str, consulted_urls: set[tuple[str, ...]]) -> bool:
+    return not source_url_fingerprints(value).isdisjoint(consulted_urls)
+
+
+def api_usage_record(raw_response: dict, context: dict | None = None) -> dict:
+    """Extract billable usage and estimate standard-tier cost at published rates."""
+    usage = raw_response.get("usage") or {}
+    input_details = usage.get("input_tokens_details") or {}
+    input_tokens = int(usage.get("input_tokens") or 0)
+    cached_tokens = int(input_details.get("cached_tokens") or 0)
+    cache_write_tokens = int(input_details.get("cache_write_tokens") or 0)
+    uncached_input_tokens = max(0, input_tokens - cached_tokens - cache_write_tokens)
+    output_tokens = int(usage.get("output_tokens") or 0)
+    web_search_calls = sum(
+        output.get("type") == "web_search_call"
+        for output in raw_response.get("output", [])
+    )
+    model = str(raw_response.get("model") or "")
+    service_tier = str(raw_response.get("service_tier") or "default")
+    rate_key = next((key for key in MODEL_PRICING if model.startswith(key)), None)
+    estimated_cost = None
+    context_band = "long" if input_tokens > LONG_CONTEXT_THRESHOLD else "short"
+    if rate_key and service_tier in {"default", "auto"}:
+        rates = MODEL_PRICING[rate_key][context_band]
+        estimated_cost = (
+            uncached_input_tokens * rates["input"]
+            + cached_tokens * rates["cached"]
+            + cache_write_tokens * rates["cache_write"]
+            + output_tokens * rates["output"]
+        ) / 1_000_000 + web_search_calls * WEB_SEARCH_COST_USD
+
+    return {
+        **(context or {}),
+        "response_id": raw_response.get("id"),
+        "model": model,
+        "service_tier": service_tier,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "pricing_version": PRICING_VERSION,
+        "context_band": context_band,
+        "input_tokens": input_tokens,
+        "uncached_input_tokens": uncached_input_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_write_tokens": cache_write_tokens,
+        "output_tokens": output_tokens,
+        "reasoning_tokens": int(
+            (usage.get("output_tokens_details") or {}).get("reasoning_tokens") or 0
+        ),
+        "web_search_calls": web_search_calls,
+        "estimated_cost_usd": round(estimated_cost, 8) if estimated_cost is not None else None,
+    }
+
+
+def append_api_usage(path: Path, record: dict) -> None:
+    """Append one response's usage before downstream validation can fail."""
+    with API_USAGE_LOCK:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+
+def summarize_api_usage(path: Path, unmetered_path: Path | None = None) -> dict:
+    """Aggregate an append-only API usage ledger by stage."""
+    records = []
+    if path.exists():
+        with open(path, encoding="utf-8") as f:
+            records = [json.loads(line) for line in f if line.strip()]
+    totals = {
+        "responses": len(records),
+        "input_tokens": sum(item["input_tokens"] for item in records),
+        "cached_tokens": sum(item["cached_tokens"] for item in records),
+        "cache_write_tokens": sum(item["cache_write_tokens"] for item in records),
+        "output_tokens": sum(item["output_tokens"] for item in records),
+        "reasoning_tokens": sum(item["reasoning_tokens"] for item in records),
+        "web_search_calls": sum(item["web_search_calls"] for item in records),
+        "estimated_cost_usd": round(sum(
+            item["estimated_cost_usd"] or 0 for item in records
+        ), 6),
+        "unpriced_responses": sum(item["estimated_cost_usd"] is None for item in records),
+    }
+    stages = {}
+    for record in records:
+        stage = record.get("stage", "unknown")
+        bucket = stages.setdefault(stage, {"responses": 0, "estimated_cost_usd": 0.0})
+        bucket["responses"] += 1
+        bucket["estimated_cost_usd"] += record["estimated_cost_usd"] or 0
+    for bucket in stages.values():
+        bucket["estimated_cost_usd"] = round(bucket["estimated_cost_usd"], 6)
+    summary = {
+        "pricing_version": PRICING_VERSION,
+        "pricing_source": "https://developers.openai.com/api/docs/pricing",
+        "totals": totals,
+        "stages": stages,
+    }
+    if unmetered_path and unmetered_path.exists():
+        with open(unmetered_path, encoding="utf-8") as f:
+            summary["unmetered"] = json.load(f)
+    return summary
+
+
+def latest_api_usage_records(path: Path, stage: str, model: str) -> dict[str, dict]:
+    """Index the latest metered responses for a stage without charging again."""
+    latest = {}
+    if not path.exists():
+        return latest
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            article_id = record.get("article_id")
+            if (
+                record.get("stage") == stage
+                and article_id
+                and str(record.get("model", "")).startswith(model)
+                and record.get("response_id")
+            ):
+                latest[str(article_id)] = record
+    return latest
+
+
+def load_api_usage_records(path: Path) -> list[dict]:
+    """Load a stable usage-ledger snapshot for concurrent resume checks."""
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def latest_matching_api_usage(records: list[dict], stage: str, model: str,
+                              **context) -> dict | None:
+    """Find the latest response matching a precise stage context."""
+    for record in reversed(records):
+        if (
+            record.get("stage") == stage
+            and str(record.get("model", "")).startswith(model)
+            and record.get("response_id")
+            and all(record.get(key) == value for key, value in context.items())
+        ):
+            return record
+    return None
+
+
+def iter_comments(comments: list[Comment]):
+    """Yield a comment tree depth-first."""
+    for comment in comments:
+        yield comment
+        yield from iter_comments(comment.children)
+
+
+def comment_index(comments: list[Comment]) -> dict[str, Comment]:
+    """Index comments by immutable HN item ID and reject corrupt caches."""
+    result = {}
+    for comment in iter_comments(comments):
+        if not comment.id or comment.id in result:
+            raise ValueError(f"Duplicate or missing comment ID: {comment.id!r}")
+        result[comment.id] = comment
+    return result
 
 
 class ArticleTextParser(HTMLParser):
@@ -194,42 +372,150 @@ class ArticleTextParser(HTMLParser):
         return text.strip()
 
 
-# -----------------------------------------------------------------------------
-# Fetching functions
-# -----------------------------------------------------------------------------
+SEARCH_TERMS = (
+    "ai",
+    '"artificial intelligence"',
+    '"machine learning"',
+    '"deep learning"',
+    '"neural network"',
+    '"language model"',
+    "gpt",
+    "transformer",
+    "robot",
+    '"self-driving"',
+)
+SEARCH_VERSION = "3.2"
+GPT2_LAUNCH_DATE = date(2019, 2, 14)
+SEARCH_END_DATE = GPT2_LAUNCH_DATE.replace(year=GPT2_LAUNCH_DATE.year + 1)
+SEARCH_START_DATE = SEARCH_END_DATE.replace(year=SEARCH_END_DATE.year - 5)
+AI_TITLE_PATTERN = re.compile(
+    r"\b(?:AI|artificial intelligence|machine learning|deep learning|neural networks?|"
+    r"language models?|GPT(?:-?\d+)?|transformers?|robot(?:s|ics)?|self-driving"
+    r")\b",
+    re.IGNORECASE,
+)
 
-def fetch_url(url: str, retries: int = 5, timeout: int = 15) -> str:
-    """Fetch URL content with retry logic. Uses requests library to avoid TLS fingerprint blocking."""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.5",
+STORY_TOPIC_PATTERNS = (
+    ("safety", re.compile(r"\b(?:alignment|existential|catastroph|AI safety|bias|misinformation)\b", re.I)),
+    ("governance", re.compile(r"\b(?:regulat|policy|ethic|surveillance|privacy|weapon)\w*\b", re.I)),
+    ("labor", re.compile(r"\b(?:job|labor|labour|work|employment|automation|wage)\w*\b", re.I)),
+    ("hardware", re.compile(r"\b(?:GPU|TPU|chip|hardware|compute|semiconductor)\w*\b", re.I)),
+    ("robotics", re.compile(r"\b(?:robot|self-driving|autonomous vehicle|drone)\w*\b", re.I)),
+    ("media", re.compile(r"\b(?:voice|image|video|music|deepfake|generative|art)\w*\b", re.I)),
+    ("capabilities", re.compile(r"\b(?:GPT|transformer|language model|deep learning|neural|benchmark|chess|Go)\w*\b", re.I)),
+    ("adoption", re.compile(r"\b(?:product|startup|business|application|assistant)\w*\b", re.I)),
+)
+
+
+def infer_story_topic(title: str) -> str:
+    """Classify a title into a stable sampling stratum."""
+    for topic, pattern in STORY_TOPIC_PATTERNS:
+        if pattern.search(title):
+            return topic
+    return "general"
+
+
+def stratified_articles(articles: list[Article], limit: int) -> list[Article]:
+    """Round-robin across publication years and topics for limited runs."""
+    if limit <= 0:
+        return []
+    strata = {}
+    for article in articles:
+        year = article.published_at[:4] or "unknown"
+        strata.setdefault((year, article.topic), []).append(article)
+
+    selected = []
+    keys = sorted(strata)
+    while len(selected) < limit:
+        added = False
+        for key in keys:
+            if strata[key] and len(selected) < limit:
+                selected.append(strata[key].pop(0))
+                added = True
+        if not added:
+            break
+    return sorted(selected, key=lambda article: article.rank)
+
+
+def search_hn_stories(end_date: date = SEARCH_END_DATE) -> list[Article]:
+    """Search HN story titles for AI terms in the five years ending one year after GPT-2."""
+    stories = {}
+    month_start = SEARCH_START_DATE
+
+    while month_start <= end_date:
+        if month_start.month == 12:
+            next_month = date(month_start.year + 1, 1, 1)
+        else:
+            next_month = date(month_start.year, month_start.month + 1, 1)
+
+        window_start = max(month_start, SEARCH_START_DATE)
+        window_end = min(next_month, end_date)
+        start_timestamp = int(datetime.combine(window_start, datetime.min.time(), tzinfo=timezone.utc).timestamp())
+        end_timestamp = int(datetime.combine(window_end, datetime.min.time(), tzinfo=timezone.utc).timestamp())
+        if next_month > end_date:
+            end_timestamp += 86400
+
+        for term in SEARCH_TERMS:
+            page = 0
+            while True:
+                response = requests.get(
+                    "https://hn.algolia.com/api/v1/search_by_date",
+                    params={
+                        "query": term,
+                        "tags": "story",
+                        "restrictSearchableAttributes": "title",
+                        "numericFilters": f"created_at_i>={start_timestamp},created_at_i<{end_timestamp}",
+                        "hitsPerPage": 100,
+                        "page": page,
+                    },
+                    timeout=30,
+                )
+                response.raise_for_status()
+                result = response.json()
+
+                for hit in result.get("hits", []):
+                    title = hit.get("title") or ""
+                    comment_count = hit.get("num_comments") or 0
+                    if not AI_TITLE_PATTERN.search(title) or comment_count == 0:
+                        continue
+                    item_id = str(hit["objectID"])
+                    hn_url = f"https://news.ycombinator.com/item?id={item_id}"
+                    stories[item_id] = Article(
+                        rank=0,
+                        title=title,
+                        url=hit.get("url") or hn_url,
+                        hn_url=hn_url,
+                        points=hit.get("points") or 0,
+                        author=hit.get("author") or "[deleted]",
+                        comment_count=comment_count,
+                        item_id=item_id,
+                        published_at=hit.get("created_at") or "",
+                        topic=infer_story_topic(title),
+                    )
+
+                page += 1
+                if page >= result.get("nbPages", 0):
+                    break
+
+        month_start = next_month
+
+    articles = sorted(
+        stories.values(),
+        key=lambda article: (-article.points, -article.comment_count, article.published_at),
+    )
+    for rank, article in enumerate(articles, start=1):
+        article.rank = rank
+    return articles
+
+
+def search_cache_metadata(end_date: date) -> dict:
+    """Describe the query semantics that produced a cached story index."""
+    return {
+        "search_version": SEARCH_VERSION,
+        "start_date": SEARCH_START_DATE.isoformat(),
+        "end_date": end_date.isoformat(),
+        "terms": list(SEARCH_TERMS),
     }
-    for attempt in range(retries):
-        try:
-            if attempt > 0:
-                wait_time = 2 ** attempt  # 2, 4, 8, 16 seconds
-                print(f"  Retry {attempt}/{retries-1} after {wait_time}s...")
-                time.sleep(wait_time)
-            response = requests.get(url, headers=headers, timeout=timeout)
-            response.raise_for_status()
-            return response.text
-        except requests.exceptions.HTTPError as e:
-            if e.response.status_code == 403 and attempt < retries - 1:
-                print(f"  Got 403, will retry...")
-                continue
-            raise
-    raise Exception(f"Failed to fetch {url} after {retries} retries")
-
-
-def fetch_frontpage(day: str) -> list[Article]:
-    """Fetch HN frontpage for a specific day (YYYY-MM-DD format)."""
-    url = f"https://news.ycombinator.com/front?day={day}"
-    print(f"Fetching frontpage: {url}")
-    page_html = fetch_url(url)
-    parser = HNFrontpageParser()
-    parser.feed(page_html)
-    return parser.articles
 
 
 def fetch_comments(item_id: str) -> list[Comment]:
@@ -249,6 +535,7 @@ def fetch_comments(item_id: str) -> list[Comment]:
                 id=str(child.get("id", "")),
                 author=child.get("author") or "[deleted]",
                 text=clean_html_to_text(child.get("text", "")),
+                created_at=child.get("created_at") or "",
                 children=parse_children(child.get("children", [])),
             )
             comments.append(comment)
@@ -325,44 +612,79 @@ def clean_html_to_text(text: str) -> str:
 # Prompt generation
 # -----------------------------------------------------------------------------
 
-PROMPT_TEMPLATE = """The following is an article that appeared on Hacker News 10 years ago, and the discussion thread.
+PROMPT_TEMPLATE = """Extract forecasts from this historical article and discussion using only information
+that was available when each comment was written. This is an extraction pass, not a hindsight evaluation.
 
-Let's use our benefit of hindsight now in 6 sections:
-
-1. Give a brief summary of the article and the discussion thread.
-2. What ended up happening to this topic? (research the topic briefly and write a summary)
-3. Give out awards for "Most prescient" and "Most wrong" comments, considering what happened.
-4. Mention any other fun or notable aspects of the article or discussion.
-5. Give out grades to specific people for their comments, considering what happened.
-6. At the end, give a final score (from 0-10) for how interesting this article and its retrospect analysis was.
-
-As for the format of Section 5, use the header "Final grades" and follow it with simply an unordered list of people and their grades in the format of "name: grade (optional comment)". Here is an example:
-
-Final grades
-- speckx: A+ (excellent predictions on ...)
-- tosh: A (correctly predicted this or that ...)
-- keepamovin: A
-- bgwalter: D
-- fsflover: F (completely wrong on ...)
-
-Your list may contain more people of course than just this toy example. Please follow the format exactly because I will be parsing it programmatically. The idea is that I will accumulate the grades for each account to identify the accounts that were over long periods of time the most prescient or the most wrong.
-
-As for the format of Section 6, use the prefix "Article hindsight analysis interestingness score:" and then the score (0-10) as a number. Give high scores to articles/discussions that are prominent, notable, or interesting in retrospect. Give low scores in cases where few predictions are made, or the topic is very niche or obscure, or the discussion is not very interesting in retrospect.
-
-Here is an example:
-Article hindsight analysis interestingness score: 8
-
----
-
+Rules:
+- Extract every explicit, falsifiable claim about a future AI-related outcome.
+- Split comments containing multiple independent forecasts into atomic claims.
+- Select the shortest ordered sequence of supplied span_ids that expresses each claim.
+- Use a distinct source span sequence for each forecast extracted from the same comment.
+- Return only supplied comment_id and span_ids values; never emit or infer a username.
+- Do not turn advice, ethical concern, technical explanation, hope, or general opinion into a forecast.
+- Put valuable non-forecast observations in insights instead; insights are never scored.
+- Use an empty list when no qualifying forecasts or insights exist.
+- Do not assess whether a forecast later proved correct.
 """
 
 
+def strict_object(properties: dict) -> dict:
+    """Build the strict object shape required by Responses structured output."""
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }
+
+
+CLAIM_EXTRACTION_SCHEMA = strict_object({
+    "summary": {"type": "string"},
+    "interestingness": {"type": "integer", "minimum": 0, "maximum": 10},
+    "claims": {
+        "type": "array",
+        "items": strict_object({
+            "comment_id": {"type": "string"},
+            "span_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+            },
+            "claim": {"type": "string"},
+            "category": {"type": "string", "enum": list(FORECAST_CATEGORIES)},
+            "horizon": {"type": "string"},
+        }),
+    },
+    "insights": {
+        "type": "array",
+        "items": strict_object({
+            "comment_id": {"type": "string"},
+            "span_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+            },
+            "insight": {"type": "string"},
+            "kind": {
+                "type": "string",
+                "enum": ["technical_analysis", "ethical_concern", "contemporaneous_fact", "other"],
+            },
+        }),
+    },
+})
+
+
 def comments_to_markdown(comments: list[Comment], indent: int = 0) -> str:
-    """Convert comment tree to markdown format."""
+    """Convert comments to anonymous markdown while preserving immutable IDs."""
     lines = []
     for comment in comments:
         prefix = "  " * indent
-        lines.append(f"{prefix}- **{comment.author}**: {comment.text}")
+        created_at = f", created_at={comment.created_at}" if comment.created_at else ""
+        lines.append(f"{prefix}- [comment_id={comment.id}{created_at}]")
+        lines.extend(
+            f"{prefix}  - [span_id=s{index}] {span}"
+            for index, span in enumerate(source_spans(comment.text), start=1)
+        )
         if comment.children:
             lines.append(comments_to_markdown(comment.children, indent + 1))
     return "\n\n".join(lines)
@@ -370,7 +692,7 @@ def comments_to_markdown(comments: list[Comment], indent: int = 0) -> str:
 
 def generate_prompt(article: Article, article_text: str, article_error: str | None,
                     comments: list[Comment]) -> str:
-    """Generate full LLM prompt for an article."""
+    """Generate an identity-blind, ex-ante forecast extraction prompt."""
     lines = [
         PROMPT_TEMPLATE,
         f"# {article.title}",
@@ -379,9 +701,7 @@ def generate_prompt(article: Article, article_text: str, article_error: str | No
         "",
         f"- **Original URL**: {article.url}",
         f"- **HN Discussion**: {article.hn_url}",
-        f"- **Points**: {article.points}",
-        f"- **Submitted by**: {article.author}",
-        f"- **Comments**: {article.comment_count}",
+        f"- **Published**: {article.published_at or 'Unknown'}",
         "",
         "## Article Content",
         "",
@@ -402,66 +722,582 @@ def generate_prompt(article: Article, article_text: str, article_error: str | No
     return "\n".join(lines)
 
 
-# -----------------------------------------------------------------------------
-# Grade parsing
-# -----------------------------------------------------------------------------
+def _validated_comment_reference(
+        raw: dict, comments_by_id: dict[str, Comment]) -> tuple[Comment, str]:
+    comment_id = str(raw.get("comment_id", ""))
+    comment = comments_by_id.get(comment_id)
+    if comment is None:
+        raise ValueError(f"Unknown comment_id in extraction: {comment_id!r}")
 
-def parse_grades(text: str) -> dict[str, dict]:
-    """Parse the Final grades section from LLM output.
+    span_ids = raw.get("span_ids")
+    if not isinstance(span_ids, list) or not span_ids:
+        raise ValueError(f"Missing source spans for comment_id {comment_id}")
+    spans = source_spans(comment.text)
+    expected_ids = [f"s{index}" for index in range(1, len(spans) + 1)]
+    try:
+        positions = [expected_ids.index(str(span_id)) for span_id in span_ids]
+    except ValueError as exc:
+        unknown_ids = [str(span_id) for span_id in span_ids if str(span_id) not in expected_ids]
+        raise ValueError(
+            f"Unknown source spans {unknown_ids} for comment_id {comment_id}; "
+            f"valid span_ids are {expected_ids}"
+        ) from exc
+    if positions != sorted(set(positions)):
+        raise ValueError(f"Source spans must be unique and ordered for comment_id {comment_id}")
+    quote_parts = [spans[positions[0]]]
+    for previous, position in zip(positions, positions[1:]):
+        separator = " " if position == previous + 1 else " [...] "
+        quote_parts.extend([separator, spans[position]])
+    quote = "".join(quote_parts)
+    return comment, quote
 
-    Returns dict of username -> {"grade": "A", "rationale": "explanation..."}
-    """
-    grades = {}
-    # Match "Final grades" with optional leading section number, #, or other prefixes
-    pattern = r'(?:^|\n)(?:\d+[\.\)]\s*)?(?:#+ *)?Final grades\s*\n'
-    match = re.search(pattern, text, re.IGNORECASE)
-    if not match:
-        return grades
 
-    grades_section = text[match.end():]
-    # Pattern: - username: GRADE (rationale text)
-    # Also handle: - username (qualifier): GRADE (rationale)
-    # Note: handle both ASCII +/- and Unicode minus (−)
-    line_pattern = r'^[\-\*]\s*([^:]+):\s*([A-F][+\-−]?)(?:\s*\(([^)]+)\))?'
+def validate_extraction(payload: dict, comments: list[Comment], article: Article,
+                        allow_invalid_insights: bool = False) -> dict:
+    """Join model output to source identities and reject hallucinated records."""
+    if not isinstance(payload, dict):
+        raise ValueError("Extraction must be a JSON object")
+    if isinstance(payload.get("interestingness"), bool) or not isinstance(payload.get("interestingness"), int):
+        raise ValueError("interestingness must be an integer")
+    if not 0 <= payload["interestingness"] <= 10:
+        raise ValueError("interestingness must be between 0 and 10")
 
-    for line in grades_section.split('\n'):
-        line = line.strip()
-        if not line:
+    comments_by_id = comment_index(comments)
+    claims = []
+    seen_claim_ids = set()
+    for raw in payload.get("claims", []):
+        comment, quote = _validated_comment_reference(raw, comments_by_id)
+        claim = normalize_text(str(raw.get("claim", "")))
+        category = raw.get("category")
+        if not claim or category not in FORECAST_CATEGORIES:
+            raise ValueError(f"Invalid claim for comment_id {comment.id}")
+        claim_id = stable_claim_id(comment.id, quote)
+        if claim_id in seen_claim_ids:
+            raise ValueError(f"Duplicate extracted claim: {claim_id}")
+        seen_claim_ids.add(claim_id)
+        claims.append({
+            "claim_id": claim_id,
+            "comment_id": comment.id,
+            "author": comment.author,
+            "comment_created_at": comment.created_at or article.published_at,
+            "quote": quote,
+            "claim": claim,
+            "category": category,
+            "horizon": normalize_text(str(raw.get("horizon", ""))),
+        })
+
+    insights = []
+    seen_insight_ids = set()
+    warnings = []
+    for raw in payload.get("insights", []):
+        try:
+            comment, quote = _validated_comment_reference(raw, comments_by_id)
+        except ValueError as exc:
+            if not allow_invalid_insights:
+                raise
+            warnings.append(f"Skipped invalid insight: {exc}")
             continue
-        if line.startswith('#') or line.startswith('['):
-            break
-        m = re.match(line_pattern, line)
-        if m:
-            username = m.group(1).strip()
-            grade = m.group(2).strip()
-            rationale = m.group(3).strip() if m.group(3) else ""
-            grades[username] = {"grade": grade, "rationale": rationale}
+        insight = normalize_text(str(raw.get("insight", "")))
+        if not insight:
+            raise ValueError(f"Empty insight for comment_id {comment.id}")
+        insight_id = stable_claim_id(comment.id, f"insight:{quote}")
+        if insight_id in seen_insight_ids:
+            if not allow_invalid_insights:
+                raise ValueError(f"Duplicate extracted insight: {insight_id}")
+            warnings.append(f"Skipped duplicate extracted insight: {insight_id}")
+            continue
+        seen_insight_ids.add(insight_id)
+        insights.append({
+            "insight_id": insight_id,
+            "comment_id": comment.id,
+            "author": comment.author,
+            "quote": quote,
+            "insight": insight,
+            "kind": raw["kind"],
+        })
 
-    return grades
+    result = {
+        "schema_version": SCHEMA_VERSION,
+        "article_id": article.item_id,
+        "summary": normalize_text(str(payload.get("summary", ""))),
+        "interestingness": payload["interestingness"],
+        "claims": claims,
+        "insights": insights,
+    }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
-def grade_to_numeric(grade: str) -> float:
-    """Convert letter grade to GPA."""
-    base = {'A': 4.0, 'B': 3.0, 'C': 2.0, 'D': 1.0, 'F': 0.0}
-    if not grade:
-        return 0.0
-    value = base.get(grade[0].upper(), 0.0)
-    if len(grade) > 1:
-        if grade[1] == '+':
-            value += 0.3
-        elif grade[1] in '-−':  # ASCII minus and Unicode minus
-            value -= 0.3
-    return value
+def build_extraction_repair_prompt(prompt: str, payload: dict, error: ValueError) -> str:
+    """Request one complete correction while preserving the original source prompt."""
+    return (
+        f"{prompt}\n\n"
+        "## Correct a rejected extraction\n\n"
+        f"Validation error: {error}\n\n"
+        "Return the complete extraction again after correcting that error. Use only span_ids listed "
+        "under the same comment_id, and never reuse one span sequence for multiple records. "
+        "Do not omit otherwise valid records.\n\n"
+        "Rejected JSON:\n"
+        f"{json.dumps(payload, ensure_ascii=False)}"
+    )
 
 
-def parse_interestingness_score(text: str) -> int | None:
-    """Parse the interestingness score (0-10) from LLM output."""
-    pattern = r'Article hindsight analysis interestingness score:\s*(\d+)'
-    match = re.search(pattern, text, re.IGNORECASE)
-    if match:
-        score = int(match.group(1))
-        return max(0, min(10, score))  # Clamp to 0-10
-    return None
+SOURCE_SCHEMA = strict_object({
+    "url": {"type": "string"},
+    "title": {"type": "string"},
+    "published_at": {"type": "string"},
+    "excerpt": {"type": "string"},
+})
+
+EVIDENCE_SCHEMA = strict_object({
+    "claims": {
+        "type": "array",
+        "items": strict_object({
+            "claim_id": {"type": "string"},
+            "research_status": {"type": "string", "enum": ["sufficient", "insufficient"]},
+            "outcome_summary": {"type": "string"},
+            "resolution_date": {"type": ["string", "null"]},
+            "sources": {"type": "array", "items": SOURCE_SCHEMA},
+        }),
+    },
+})
+
+JUDGMENT_SCHEMA = strict_object({
+    "judgments": {
+        "type": "array",
+        "items": strict_object({
+            "claim_id": {"type": "string"},
+            "outcome": {
+                "type": "string",
+                "enum": [*OUTCOME_SCORES, "unresolved"],
+            },
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+            "resolution_date": {"type": ["string", "null"]},
+            "rationale": {"type": "string"},
+        }),
+    },
+})
+
+
+def parse_date_value(value: str | None, field_name: str) -> date | None:
+    """Parse a model-supplied ISO date without accepting free-form dates."""
+    if value in (None, ""):
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field_name}: {value!r}") from exc
+
+
+def source_date_upper_bound(value: str, field_name: str) -> date:
+    """Parse source dates conservatively when search metadata has month/year precision."""
+    normalized = normalize_text(value)
+    try:
+        if re.fullmatch(r"\d{4}", normalized):
+            return date(int(normalized), 12, 31)
+        if re.fullmatch(r"\d{4}-\d{2}", normalized):
+            year, month = map(int, normalized.split("-"))
+            return date(year, month, monthrange(year, month)[1])
+        return date.fromisoformat(normalized[:10])
+    except ValueError as exc:
+        raise ValueError(f"Invalid {field_name}: {value!r}") from exc
+
+
+def _validate_exact_ids(records: list[dict], expected_ids: set[str], kind: str) -> None:
+    record_ids = [str(record.get("claim_id", "")) for record in records]
+    if len(record_ids) != len(set(record_ids)):
+        raise ValueError(f"Duplicate claim_id in {kind}")
+    if set(record_ids) != expected_ids:
+        missing = sorted(expected_ids - set(record_ids))
+        unknown = sorted(set(record_ids) - expected_ids)
+        raise ValueError(f"Wrong claim IDs in {kind}; missing={missing}, unknown={unknown}")
+
+
+def repair_unique_record_ids(records: list[dict], expected_ids: set[str]) -> tuple[list[dict], list[str]]:
+    """Repair only unambiguous malformed IDs using the source comment boundary."""
+    def edit_distance(left: str, right: str) -> int:
+        previous = list(range(len(right) + 1))
+        for left_index, left_character in enumerate(left, 1):
+            current = [left_index]
+            for right_index, right_character in enumerate(right, 1):
+                current.append(min(
+                    current[-1] + 1,
+                    previous[right_index] + 1,
+                    previous[right_index - 1] + (left_character != right_character),
+                ))
+            previous = current
+        return previous[-1]
+
+    record_ids = [str(record.get("claim_id", "")) for record in records]
+    missing = expected_ids - set(record_ids)
+    unknown = set(record_ids) - expected_ids
+    replacements = {}
+    for unknown_id in unknown:
+        candidates = [
+            expected_id for expected_id in missing
+            if expected_id.partition(":")[0] == unknown_id.partition(":")[0]
+            and edit_distance(expected_id, unknown_id) <= 2
+        ]
+        if not candidates:
+            same_comment = [
+                expected_id for expected_id in missing
+                if expected_id.partition(":")[0] == unknown_id.partition(":")[0]
+            ]
+            if len(same_comment) == 1:
+                candidates = same_comment
+        if len(candidates) == 1:
+            replacements[unknown_id] = candidates[0]
+    if len(replacements) != len(unknown) or len(set(replacements.values())) != len(replacements):
+        return records, []
+
+    repaired = []
+    warnings = []
+    for record in records:
+        original_id = str(record.get("claim_id", ""))
+        repaired_id = replacements.get(original_id, original_id)
+        repaired.append({**record, "claim_id": repaired_id})
+        if repaired_id != original_id:
+            warnings.append(f"Repaired claim_id {original_id!r} to {repaired_id!r}")
+    return repaired, warnings
+
+
+def validate_evidence(payload: dict, claims: list[dict], as_of: date,
+                      consulted_sources: list[dict]) -> dict:
+    """Validate evidence coverage, search provenance, independence, and cutoff."""
+    records = payload.get("claims", []) if isinstance(payload, dict) else []
+    expected_ids = {claim["claim_id"] for claim in claims}
+    records, warnings = repair_unique_record_ids(records, expected_ids)
+    _validate_exact_ids(records, expected_ids, "evidence")
+    consulted_urls = {
+        fingerprint
+        for source in consulted_sources
+        if isinstance(source, dict) and source.get("url")
+        for fingerprint in source_url_fingerprints(source["url"])
+    }
+
+    validated = []
+    for record in records:
+        sources = []
+        source_urls = set()
+        source_domains = set()
+        for source in record.get("sources", []):
+            url = normalize_text(str(source.get("url", "")))
+            try:
+                canonical_source_url = canonical_url(url)
+                parsed_url = urllib.parse.urlparse(canonical_source_url)
+                source_key = source_url_key(url)
+                if not source_url_was_consulted(url, consulted_urls):
+                    raise ValueError("URL was not returned by web search")
+                if source_key in source_urls:
+                    raise ValueError("duplicate URL")
+                published_at = normalize_text(str(source.get("published_at", "")))
+                if not published_at:
+                    raise ValueError("no verifiable publication date")
+                if source_date_upper_bound(published_at, "source published_at") > as_of:
+                    raise ValueError(f"published after cutoff {as_of}")
+            except ValueError as exc:
+                warnings.append(f"Skipped evidence source {url!r}: {exc}")
+                continue
+            source_urls.add(source_key)
+            source_domains.add(parsed_url.netloc.casefold().removeprefix("www."))
+            sources.append({
+                "url": url,
+                "title": normalize_text(str(source.get("title", ""))),
+                "published_at": published_at,
+                "excerpt": normalize_text(str(source.get("excerpt", ""))),
+            })
+
+        research_status = record.get("research_status")
+        if research_status not in {"sufficient", "insufficient"}:
+            raise ValueError(f"Invalid research status for {record.get('claim_id')}")
+        if research_status == "sufficient" and len(source_domains) < 2:
+            research_status = "insufficient"
+            warnings.append(
+                f"Downgraded {record['claim_id']!r} to insufficient: fewer than two domains"
+            )
+
+        try:
+            resolution_date = parse_date_value(record.get("resolution_date"), "resolution_date")
+            if resolution_date and resolution_date > as_of:
+                raise ValueError(f"newer than cutoff {as_of}")
+        except ValueError as exc:
+            warnings.append(f"Removed invalid resolution date for {record['claim_id']!r}: {exc}")
+            resolution_date = None
+            research_status = "insufficient"
+        validated.append({
+            "claim_id": record["claim_id"],
+            "research_status": research_status,
+            "outcome_summary": normalize_text(str(record.get("outcome_summary", ""))),
+            "resolution_date": resolution_date.isoformat() if resolution_date else None,
+            "sources": sources,
+        })
+
+    result = {"claims": validated}
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+def validate_judgments(payload: dict, claims: list[dict], as_of: date) -> dict:
+    """Validate a complete, duplicate-free judgment set for known claims."""
+    records = payload.get("judgments", []) if isinstance(payload, dict) else []
+    expected_ids = {claim["claim_id"] for claim in claims}
+    records, warnings = repair_unique_record_ids(records, expected_ids)
+    _validate_exact_ids(records, expected_ids, "judgments")
+
+    validated = []
+    for record in records:
+        outcome = record.get("outcome")
+        if outcome not in {*OUTCOME_SCORES, "unresolved"}:
+            raise ValueError(f"Invalid outcome for {record.get('claim_id')}")
+        confidence = record.get("confidence")
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            raise ValueError(f"Invalid confidence for {record.get('claim_id')}")
+        if not 0 <= confidence <= 1:
+            raise ValueError(f"Confidence outside [0, 1] for {record.get('claim_id')}")
+        try:
+            resolution_date = parse_date_value(record.get("resolution_date"), "resolution_date")
+            if resolution_date and resolution_date > as_of:
+                raise ValueError(f"newer than cutoff {as_of}")
+        except ValueError as exc:
+            warnings.append(f"Changed {record['claim_id']!r} to unresolved: {exc}")
+            outcome = "unresolved"
+            resolution_date = None
+        if outcome == "unresolved" and resolution_date:
+            warnings.append(f"Removed resolution date from unresolved claim {record['claim_id']!r}")
+            resolution_date = None
+        if outcome != "unresolved" and resolution_date is None:
+            warnings.append(
+                f"Changed {record['claim_id']!r} to unresolved: no resolution date"
+            )
+            outcome = "unresolved"
+        validated.append({
+            "claim_id": record["claim_id"],
+            "outcome": outcome,
+            "confidence": round(float(confidence), 3),
+            "resolution_date": resolution_date.isoformat() if resolution_date else None,
+            "rationale": normalize_text(str(record.get("rationale", ""))),
+        })
+    result = {"judgments": validated}
+    if warnings:
+        result["warnings"] = warnings
+    return result
+
+
+def run_structured_response(client, model: str, prompt: str, schema: dict, name: str,
+                            use_web: bool = False, usage_log: Path | None = None,
+                            usage_context: dict | None = None) -> tuple[dict, dict]:
+    """Call Responses with strict JSON and retain a reproducibility manifest."""
+    request = {
+        "model": model,
+        "input": prompt,
+        "service_tier": "default",
+        "reasoning": {"effort": "medium"},
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": name,
+                "schema": schema,
+                "strict": True,
+            },
+        },
+    }
+    if use_web:
+        request.update({
+            "tools": [{"type": "web_search", "search_context_size": "high"}],
+            "tool_choice": "required",
+            "include": ["web_search_call.action.sources"],
+        })
+
+    response = client.responses.create(**request)
+    raw_response = response.model_dump(warnings=False)
+    usage = api_usage_record(raw_response, usage_context)
+    if usage_log is not None:
+        append_api_usage(usage_log, usage)
+    if response.status != "completed":
+        reason = getattr(response.incomplete_details, "reason", "unknown")
+        raise RuntimeError(f"Incomplete model response: {reason}")
+    for output in response.output:
+        if getattr(output, "type", None) != "message":
+            continue
+        for content in getattr(output, "content", []):
+            if getattr(content, "type", None) == "refusal":
+                raise RuntimeError(f"Model refused request: {content.refusal}")
+
+    consulted_sources = response_consulted_sources(response)
+
+    return json.loads(response.output_text), {
+        "response_id": response.id,
+        "requested_model": model,
+        "response_model": response.model,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "consulted_sources": consulted_sources,
+        "usage": usage,
+    }
+
+
+def response_consulted_sources(response) -> list[dict]:
+    """Read web provenance from SDK objects without lossy union serialization."""
+    consulted_sources = []
+    for output in response.output:
+        if getattr(output, "type", None) == "web_search_call":
+            action = getattr(output, "action", None)
+            for source in getattr(action, "sources", None) or []:
+                url = getattr(source, "url", None)
+                if url:
+                    consulted_sources.append({"url": url, "title": ""})
+        elif getattr(output, "type", None) == "message":
+            for content in getattr(output, "content", []):
+                for annotation in getattr(content, "annotations", []):
+                    if getattr(annotation, "type", None) == "url_citation":
+                        url = getattr(annotation, "url", None)
+                        if url:
+                            consulted_sources.append({
+                                "url": url,
+                                "title": getattr(annotation, "title", ""),
+                            })
+    return consulted_sources
+
+
+def retrieve_structured_response(client, usage: dict, requested_model: str,
+                                 include_web_sources: bool = True) -> tuple[dict, dict]:
+    """Retrieve and decode a previously metered web-grounded response."""
+    retrieve_options = {}
+    if include_web_sources:
+        retrieve_options["include"] = ["web_search_call.action.sources"]
+    response = client.responses.retrieve(usage["response_id"], **retrieve_options)
+    if response.status != "completed":
+        raise RuntimeError(f"Stored response is not complete: {response.status}")
+    return json.loads(response.output_text), {
+        "response_id": response.id,
+        "requested_model": requested_model,
+        "response_model": response.model,
+        "generated_at": usage["generated_at"],
+        "consulted_sources": response_consulted_sources(response),
+        "usage": usage,
+        "recovered_from_ledger": True,
+    }
+
+
+def public_claim(claim: dict) -> dict:
+    """Strip identity fields before research or grading."""
+    return {
+        "claim_id": claim["claim_id"],
+        "comment_created_at": claim["comment_created_at"],
+        "quote": claim["quote"],
+        "claim": claim["claim"],
+        "category": claim["category"],
+        "horizon": claim["horizon"],
+    }
+
+
+def public_evidence(evidence: dict) -> dict:
+    """Keep only the neutral, validated outcome dossier for graders."""
+    return {
+        "claims": [{
+            "claim_id": item["claim_id"],
+            "research_status": item["research_status"],
+            "outcome_summary": item["outcome_summary"],
+            "resolution_date": item["resolution_date"],
+            "sources": item["sources"],
+        } for item in evidence["claims"]],
+    }
+
+
+def build_research_prompt(article: Article, claims: list[dict], as_of: date) -> str:
+    """Build a web-grounding request without commenter identities."""
+    return "\n".join([
+        "Research what happened to each historical forecast below.",
+        f"Use only evidence published on or before {as_of.isoformat()}.",
+        "Search the web. Prefer primary, official, peer-reviewed, or high-quality reporting sources.",
+        "Mark evidence sufficient only when at least two independent domains support an assessment.",
+        "Cite only pages you opened through web search and whose publication date you can establish.",
+        "If a source date cannot be established, omit that source and mark the evidence insufficient if needed.",
+        "Do not decide whether the forecast is correct; produce a neutral outcome dossier.",
+        f"Article title: {article.title}",
+        f"Article published: {article.published_at or 'Unknown'}",
+        "Forecasts:",
+        json.dumps([public_claim(claim) for claim in claims], indent=2),
+    ])
+
+
+def build_judgment_prompt(article: Article, claims: list[dict], evidence: dict, as_of: date,
+                          prior_judgments: list[dict] | None = None) -> str:
+    """Build an identity-blind grading or disagreement-adjudication request."""
+    lines = [
+        "Evaluate each historical forecast only against the supplied evidence dossier.",
+        f"The evaluation cutoff is {as_of.isoformat()}.",
+        "Use unresolved when evidence is insufficient or the forecast horizon has not elapsed.",
+        "Judge the claim as written. Do not reward a vague nearby idea or punish a reasonable uncertainty.",
+        "Outcome meanings: true, mostly_true, mixed, mostly_false, false, unresolved.",
+        f"Article title: {article.title}",
+        f"Article published: {article.published_at or 'Unknown'}",
+        "Forecasts:",
+        json.dumps([public_claim(claim) for claim in claims], indent=2),
+        "Evidence dossier:",
+        json.dumps(public_evidence(evidence), indent=2),
+    ]
+    if prior_judgments is not None:
+        lines.extend([
+            "Independent graders disagreed. Adjudicate from the forecast and evidence, not by voting.",
+            "Prior judgments:",
+            json.dumps(prior_judgments, indent=2),
+        ])
+    return "\n".join(lines)
+
+
+def _lead_years(comment_created_at: str, resolution_date: str | None) -> float | None:
+    forecast_date = parse_date_value(comment_created_at, "comment_created_at")
+    resolved_date = parse_date_value(resolution_date, "resolution_date")
+    if not forecast_date or not resolved_date:
+        return None
+    return round(max(0.0, (resolved_date - forecast_date).days / 365.2425), 2)
+
+
+def build_consensus(claims: list[dict], evidence: dict, grader_results: list[dict],
+                    adjudication: dict | None = None) -> list[dict]:
+    """Derive deterministic scores, using adjudication only on disagreements."""
+    evidence_by_id = {item["claim_id"]: item for item in evidence["claims"]}
+    grader_maps = [
+        {item["claim_id"]: item for item in result["judgments"]}
+        for result in grader_results
+    ]
+    adjudication_by_id = {
+        item["claim_id"]: item for item in (adjudication or {}).get("judgments", [])
+    }
+
+    consensus = []
+    for claim in claims:
+        claim_id = claim["claim_id"]
+        votes = [grader[claim_id] for grader in grader_maps]
+        outcomes = {vote["outcome"] for vote in votes}
+        if len(outcomes) == 1:
+            decision = max(votes, key=lambda vote: vote["confidence"])
+            confidence = sum(vote["confidence"] for vote in votes) / len(votes)
+            decision_source = "agreement"
+        else:
+            if claim_id not in adjudication_by_id:
+                raise ValueError(f"Missing adjudication for disputed claim {claim_id}")
+            decision = adjudication_by_id[claim_id]
+            confidence = decision["confidence"]
+            decision_source = "adjudication"
+
+        outcome = decision["outcome"]
+        consensus.append({
+            **claim,
+            "outcome": outcome,
+            "score": OUTCOME_SCORES.get(outcome),
+            "confidence": round(float(confidence), 3),
+            "resolution_date": decision["resolution_date"],
+            "lead_years": _lead_years(claim["comment_created_at"], decision["resolution_date"]),
+            "rationale": decision["rationale"],
+            "decision_source": decision_source,
+            "research_status": evidence_by_id[claim_id]["research_status"],
+            "outcome_summary": evidence_by_id[claim_id]["outcome_summary"],
+            "sources": evidence_by_id[claim_id]["sources"],
+        })
+    return consensus
 
 
 # -----------------------------------------------------------------------------
@@ -481,26 +1317,116 @@ def get_output_dir(target_date: str | None = None) -> Path:
     return base
 
 
+def read_json(path: Path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_json(path: Path, value) -> None:
+    temporary_path = path.with_name(f"{path.name}.tmp")
+    with open(temporary_path, "w", encoding="utf-8") as f:
+        json.dump(value, f, indent=2)
+    temporary_path.replace(path)
+
+
+def load_article_comments(article_dir: Path) -> list[Comment]:
+    comments_file = article_dir / "comments.json"
+    if not comments_file.exists():
+        return []
+    return [Comment.from_dict(item) for item in read_json(comments_file)]
+
+
+def comments_have_timestamps(records: list[dict]) -> bool:
+    """Return whether a cached comment tree supports forecast lead-time calculations."""
+    return all(
+        bool(record.get("created_at"))
+        and comments_have_timestamps(record.get("children", []))
+        for record in records
+    )
+
+
+def cache_matches(path: Path, expected_metadata: dict) -> bool:
+    """Reuse a paid API artifact only when its reproducibility fields match."""
+    if not path.exists():
+        return False
+    metadata = read_json(path).get("_meta", {})
+    mismatches = {
+        key: (metadata.get(key), expected)
+        for key, expected in expected_metadata.items()
+        if metadata.get(key) != expected
+    }
+    if mismatches:
+        details = ", ".join(
+            f"{key}: cached={actual!r}, requested={expected!r}"
+            for key, (actual, expected) in mismatches.items()
+        )
+        raise RuntimeError(f"Stale cache {path}: {details}. Clean this stage before rerunning.")
+    return True
+
+
+def update_run_manifest(data_dir: Path, **updates) -> None:
+    manifest_file = data_dir / "run.json"
+    manifest = read_json(manifest_file) if manifest_file.exists() else {
+        "schema_version": SCHEMA_VERSION,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    manifest.update(updates)
+    manifest["updated_at"] = datetime.now(timezone.utc).isoformat()
+    write_json(manifest_file, manifest)
+
+
+def run_article_jobs(jobs: list[tuple], worker, max_workers: int, label: str) -> None:
+    """Run independent article jobs and fail the stage if any article fails."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    failures = []
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(worker, job): job for job in jobs}
+        for future in as_completed(futures):
+            article = futures[future][1]
+            try:
+                detail = future.result()
+                print(f"  {article.item_id}: {article.title[:50]}... {detail}")
+            except Exception as exc:
+                failures.append((article.item_id, str(exc)))
+                print(f"  {article.item_id}: {article.title[:50]}... Error: {exc}")
+    if failures:
+        raise RuntimeError(f"{label} failed for {len(failures)} article(s): {failures}")
+
+
 def stage_fetch(target_date: str, limit: int | None = None):
-    """Stage 1: Fetch frontpage and all article data."""
+    """Stage 1: Search historical AI stories and fetch their article data."""
     data_dir = get_data_dir(target_date)
     data_dir.mkdir(parents=True, exist_ok=True)
 
     frontpage_file = data_dir / "frontpage.json"
+    search_manifest_file = data_dir / "search.json"
+    target = date.fromisoformat(target_date)
+    expected_search_metadata = search_cache_metadata(target)
 
-    # Fetch frontpage if not cached
-    if frontpage_file.exists():
-        print(f"Loading cached frontpage from {frontpage_file}")
-        with open(frontpage_file) as f:
-            articles = [Article(**a) for a in json.load(f)]
+    cache_is_current = (
+        frontpage_file.exists()
+        and search_manifest_file.exists()
+        and read_json(search_manifest_file) == expected_search_metadata
+    )
+    if cache_is_current:
+        print(f"Loading cached search results from {frontpage_file}")
+        with open(frontpage_file, encoding="utf-8") as f:
+            article_records = json.load(f)
+            for record in article_records:
+                record.setdefault("topic", infer_story_topic(record.get("title", "")))
+            articles = [Article(**record) for record in article_records]
     else:
-        articles = fetch_frontpage(target_date)
-        with open(frontpage_file, 'w') as f:
+        if frontpage_file.exists():
+            print("Refreshing story index because its search metadata is missing or stale")
+        articles = search_hn_stories(target)
+        with open(frontpage_file, 'w', encoding="utf-8") as f:
             json.dump([asdict(a) for a in articles], f, indent=2)
+        write_json(search_manifest_file, expected_search_metadata)
         print(f"Saved frontpage to {frontpage_file}")
 
-    if limit:
-        articles = articles[:limit]
+    if limit is not None:
+        articles = stratified_articles(articles, limit)
 
     print(f"\nFetching data for {len(articles)} articles...")
 
@@ -508,11 +1434,9 @@ def stage_fetch(target_date: str, limit: int | None = None):
         article_dir = data_dir / article.item_id
         article_dir.mkdir(exist_ok=True)
 
-        # Save article metadata
         meta_file = article_dir / "meta.json"
-        if not meta_file.exists():
-            with open(meta_file, 'w') as f:
-                json.dump(asdict(article), f, indent=2)
+        with open(meta_file, 'w', encoding="utf-8") as f:
+            json.dump(asdict(article), f, indent=2)
 
         # Fetch article content
         article_file = article_dir / "article.txt"
@@ -520,18 +1444,22 @@ def stage_fetch(target_date: str, limit: int | None = None):
         if not article_file.exists() and not error_file.exists():
             text, error = fetch_article_content(article.url)
             if error:
-                with open(error_file, 'w') as f:
+                with open(error_file, 'w', encoding="utf-8") as f:
                     f.write(error)
             else:
-                with open(article_file, 'w') as f:
+                with open(article_file, 'w', encoding="utf-8") as f:
                     f.write(text)
             time.sleep(0.5)  # Be nice
 
         # Fetch comments
         comments_file = article_dir / "comments.json"
-        if not comments_file.exists():
+        refresh_comments = not comments_file.exists()
+        if comments_file.exists() and not comments_have_timestamps(read_json(comments_file)):
+            print(f"  Refreshing comments without timestamps: {article.item_id}")
+            refresh_comments = True
+        if refresh_comments:
             comments = fetch_comments(article.item_id)
-            with open(comments_file, 'w') as f:
+            with open(comments_file, 'w', encoding="utf-8") as f:
                 json.dump([c.to_dict() for c in comments], f, indent=2)
             time.sleep(0.2)  # Be nice
 
@@ -539,48 +1467,40 @@ def stage_fetch(target_date: str, limit: int | None = None):
 
 
 def stage_prompt(target_date: str):
-    """Stage 2: Generate prompts for all articles."""
+    """Stage 2: Generate identity-blind extraction prompts."""
     data_dir = get_data_dir(target_date)
 
     for article_dir in sorted(data_dir.iterdir()):
         if not article_dir.is_dir():
             continue
 
-        prompt_file = article_dir / "prompt.md"
-        if prompt_file.exists():
-            continue
+        prompt_file = article_dir / "extraction_prompt.md"
 
         meta_file = article_dir / "meta.json"
         if not meta_file.exists():
             continue
 
-        with open(meta_file) as f:
-            article = Article(**json.load(f))
+        article = Article(**read_json(meta_file))
 
         # Load article content
         article_file = article_dir / "article.txt"
         error_file = article_dir / "article_error.txt"
         if article_file.exists():
-            article_text = article_file.read_text()
+            article_text = article_file.read_text(encoding="utf-8")
             article_error = None
         elif error_file.exists():
             article_text = ""
-            article_error = error_file.read_text()
+            article_error = error_file.read_text(encoding="utf-8")
         else:
             article_text = ""
             article_error = "Not fetched"
 
         # Load comments
-        comments_file = article_dir / "comments.json"
-        if comments_file.exists():
-            with open(comments_file) as f:
-                comments = [Comment.from_dict(c) for c in json.load(f)]
-        else:
-            comments = []
+        comments = load_article_comments(article_dir)
 
         # Generate prompt
         prompt = generate_prompt(article, article_text, article_error, comments)
-        with open(prompt_file, 'w') as f:
+        with open(prompt_file, 'w', encoding="utf-8") as f:
             f.write(prompt)
 
         print(f"Generated prompt for {article.item_id}: {article.title[:50]}...")
@@ -588,127 +1508,629 @@ def stage_prompt(target_date: str):
     print(f"\nPrompts generated in {data_dir}")
 
 
-def stage_analyze(target_date: str, model: str = "gpt-5.1", max_workers: int = 5):
-    """Stage 3: Run LLM analysis on all prompts."""
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+def stage_extract(target_date: str, model: str = "gpt-5.6-luna", max_workers: int = 40):
+    """Stage 3: Extract atomic forecasts without access to hindsight evidence."""
     from dotenv import load_dotenv
     from openai import OpenAI
 
     load_dotenv()
     client = OpenAI()
     data_dir = get_data_dir(target_date)
-
-    # Collect articles to analyze
-    to_analyze = []
+    usage_log = data_dir / "api_usage.jsonl"
+    jobs = []
     for article_dir in sorted(data_dir.iterdir()):
         if not article_dir.is_dir():
             continue
 
-        prompt_file = article_dir / "prompt.md"
-        response_file = article_dir / "response.md"
-
-        if not prompt_file.exists() or response_file.exists():
+        prompt_file = article_dir / "extraction_prompt.md"
+        extraction_file = article_dir / "extraction.json"
+        if not prompt_file.exists():
+            continue
+        prompt = prompt_file.read_text(encoding="utf-8")
+        expected_metadata = {
+            "requested_model": model,
+            "prompt_version": EXTRACTION_PROMPT_VERSION,
+            "input_sha256": text_digest(prompt),
+        }
+        if cache_matches(extraction_file, expected_metadata):
             continue
 
-        meta_file = article_dir / "meta.json"
-        with open(meta_file) as f:
-            article = Article(**json.load(f))
+        article = Article(**read_json(article_dir / "meta.json"))
+        jobs.append((article_dir, article, prompt, expected_metadata))
 
-        to_analyze.append((article_dir, article, prompt_file.read_text()))
-
-    if not to_analyze:
-        print("No articles to analyze.")
+    if not jobs:
+        print("No articles to extract.")
         return
 
-    print(f"Analyzing {len(to_analyze)} articles with {max_workers} workers...")
+    print(f"Extracting forecasts from {len(jobs)} articles with {max_workers} workers...")
 
-    def analyze_one(item):
-        article_dir, article, prompt = item
-        response_file = article_dir / "response.md"
-        try:
-            response = client.responses.create(
-                model=model,
-                input=prompt,
-                reasoning={"effort": "medium"},
-                text={"verbosity": "medium"},
+    def extract_one(job):
+        article_dir, article, prompt, expected_metadata = job
+        comments = load_article_comments(article_dir)
+        attempt_prompt = prompt
+        api_attempts = []
+        for attempt in range(2):
+            payload, api_metadata = run_structured_response(
+                client, model, attempt_prompt, CLAIM_EXTRACTION_SCHEMA, "forecast_extraction",
+                usage_log=usage_log,
+                usage_context={
+                    "stage": "extract",
+                    "article_id": article.item_id,
+                    "attempt": attempt + 1,
+                    "repair": attempt > 0,
+                },
             )
-            result = response.output_text
-            with open(response_file, 'w') as f:
-                f.write(result)
-            return (article.item_id, article.title[:50], len(result), None)
-        except Exception as e:
-            return (article.item_id, article.title[:50], 0, str(e))
+            api_attempts.append(api_metadata)
+            try:
+                extraction = validate_extraction(payload, comments, article)
+                break
+            except ValueError as exc:
+                if attempt == 1:
+                    extraction = validate_extraction(
+                        payload, comments, article, allow_invalid_insights=True
+                    )
+                    break
+                attempt_prompt = build_extraction_repair_prompt(prompt, payload, exc)
+        extraction["_meta"] = {
+            **api_metadata,
+            **expected_metadata,
+            "api_attempts": api_attempts,
+        }
+        write_json(article_dir / "extraction.json", extraction)
+        return f"{len(extraction['claims'])} forecasts, {len(extraction['insights'])} insights"
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(analyze_one, item): item for item in to_analyze}
-        for future in as_completed(futures):
-            item_id, title, chars, error = future.result()
-            if error:
-                print(f"  {item_id}: {title}... Error: {error}")
-            else:
-                print(f"  {item_id}: {title}... Done ({chars} chars)")
+    run_article_jobs(jobs, extract_one, max_workers, "Extraction")
+    update_run_manifest(
+        data_dir,
+        extraction_model=model,
+        extraction_prompt_version=EXTRACTION_PROMPT_VERSION,
+    )
+    print(f"\nExtraction complete. Results in {data_dir}")
 
-    print(f"\nAnalysis complete. Results in {data_dir}")
+
+def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: int = 40,
+                   as_of: date | None = None):
+    """Stage 4: Build a cited outcome dossier with mandatory web search."""
+    from dotenv import load_dotenv
+    from openai import OpenAI
+
+    load_dotenv()
+    client = OpenAI()
+    data_dir = get_data_dir(target_date)
+    usage_log = data_dir / "api_usage.jsonl"
+    prior_responses = latest_api_usage_records(usage_log, "research", model)
+    evaluation_date = as_of or date.today()
+    jobs = []
+    for article_dir in sorted(data_dir.iterdir()):
+        if not article_dir.is_dir() or not (article_dir / "extraction.json").exists():
+            continue
+        article = Article(**read_json(article_dir / "meta.json"))
+        extraction = read_json(article_dir / "extraction.json")
+        prompt = build_research_prompt(article, extraction["claims"], evaluation_date)
+        expected_metadata = {
+            "requested_model": model,
+            "prompt_version": EVIDENCE_PROMPT_VERSION,
+            "evaluation_as_of": evaluation_date.isoformat(),
+            "input_sha256": text_digest(prompt),
+        }
+        evidence_file = article_dir / "evidence.json"
+        if cache_matches(evidence_file, expected_metadata):
+            continue
+        jobs.append((article_dir, article, extraction, prompt, expected_metadata))
+
+    if not jobs:
+        print("No articles to research.")
+        return
+
+    print(f"Researching outcomes for {len(jobs)} articles with {max_workers} workers...")
+
+    def research_one(job):
+        article_dir, article, extraction, prompt, expected_metadata = job
+        claims = extraction["claims"]
+        if claims:
+            evidence = None
+            recovery_error = None
+            prior_usage = prior_responses.get(article.item_id)
+            if prior_usage and prior_usage.get("input_sha256") in {
+                None, expected_metadata["input_sha256"]
+            }:
+                try:
+                    payload, api_metadata = retrieve_structured_response(
+                        client, prior_usage, model
+                    )
+                    evidence = validate_evidence(
+                        payload, claims, evaluation_date, api_metadata["consulted_sources"]
+                    )
+                except Exception as exc:
+                    recovery_error = f"{type(exc).__name__}: {exc}"
+            if evidence is None:
+                payload, api_metadata = run_structured_response(
+                    client, model, prompt, EVIDENCE_SCHEMA, "forecast_evidence", use_web=True,
+                    usage_log=usage_log,
+                    usage_context={
+                        "stage": "research",
+                        "article_id": article.item_id,
+                        "prompt_version": EVIDENCE_PROMPT_VERSION,
+                        "evaluation_as_of": evaluation_date.isoformat(),
+                        "input_sha256": expected_metadata["input_sha256"],
+                    },
+                )
+                evidence = validate_evidence(
+                    payload, claims, evaluation_date, api_metadata["consulted_sources"]
+                )
+                if recovery_error:
+                    api_metadata["recovery_error"] = recovery_error
+        else:
+            evidence = {"claims": []}
+            api_metadata = {
+                "response_id": None,
+                "requested_model": model,
+                "response_model": None,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "consulted_sources": [],
+            }
+        evidence.update({
+            "schema_version": SCHEMA_VERSION,
+            "article_id": article.item_id,
+            "evaluation_as_of": evaluation_date.isoformat(),
+            "_meta": {
+                **api_metadata,
+                **expected_metadata,
+            },
+        })
+        write_json(article_dir / "evidence.json", evidence)
+        source_count = sum(len(item["sources"]) for item in evidence["claims"])
+        return f"{source_count} cited sources"
+
+    run_article_jobs(jobs, research_one, max_workers, "Research")
+    update_run_manifest(
+        data_dir,
+        research_model=model,
+        evidence_prompt_version=EVIDENCE_PROMPT_VERSION,
+        evaluation_as_of=evaluation_date.isoformat(),
+    )
+    print(f"\nResearch complete. Results in {data_dir}")
+
+
+def _enforce_evidence_status(judgments: dict, evidence: dict) -> None:
+    status_by_id = {item["claim_id"]: item["research_status"] for item in evidence["claims"]}
+    for judgment in judgments["judgments"]:
+        if status_by_id[judgment["claim_id"]] == "insufficient" and judgment["outcome"] != "unresolved":
+            raise ValueError(f"Claim with insufficient evidence was scored: {judgment['claim_id']}")
+
+
+def complete_grader_judgments(graded: dict, claims: list[dict], evidence: dict) -> dict:
+    """Add deterministic unresolved decisions for claims lacking sufficient evidence."""
+    status_by_id = {item["claim_id"]: item["research_status"] for item in evidence["claims"]}
+    graded_by_id = {item["claim_id"]: item for item in graded["judgments"]}
+    completed = []
+    for claim in claims:
+        claim_id = claim["claim_id"]
+        if status_by_id[claim_id] == "sufficient":
+            completed.append(graded_by_id[claim_id])
+        else:
+            completed.append({
+                "claim_id": claim_id,
+                "outcome": "unresolved",
+                "confidence": 1.0,
+                "resolution_date": None,
+                "rationale": "Evidence was insufficient at the evaluation cutoff.",
+            })
+    result = {"judgments": completed}
+    if graded.get("warnings"):
+        result["warnings"] = graded["warnings"]
+    return result
+
+
+def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int = 40,
+                graders: int = 2, adjudicator_model: str | None = None,
+                as_of: date | None = None):
+    """Stage 5: Run independent judges and adjudicate only disagreements."""
+    from dotenv import load_dotenv
+    from openai import OpenAI
+
+    if graders < 2:
+        raise ValueError("At least two independent graders are required")
+    load_dotenv()
+    client = OpenAI()
+    data_dir = get_data_dir(target_date)
+    usage_log = data_dir / "api_usage.jsonl"
+    prior_judge_usage = load_api_usage_records(usage_log)
+    evaluation_date = as_of or date.today()
+    adjudicator = adjudicator_model or model
+    grader_models = [model] * graders
+    jobs = []
+    for article_dir in sorted(data_dir.iterdir()):
+        if not article_dir.is_dir() or not (article_dir / "evidence.json").exists():
+            continue
+        article = Article(**read_json(article_dir / "meta.json"))
+        extraction = read_json(article_dir / "extraction.json")
+        evidence = read_json(article_dir / "evidence.json")
+        if evidence.get("evaluation_as_of") != evaluation_date.isoformat():
+            raise RuntimeError(f"Evidence cutoff mismatch in {article_dir}")
+        sufficient_ids = {
+            item["claim_id"] for item in evidence["claims"]
+            if item["research_status"] == "sufficient"
+        }
+        gradable_claims = [
+            claim for claim in extraction["claims"] if claim["claim_id"] in sufficient_ids
+        ]
+        gradable_evidence = {
+            "claims": [
+                item for item in evidence["claims"] if item["claim_id"] in sufficient_ids
+            ]
+        }
+        prompt = build_judgment_prompt(
+            article, gradable_claims, gradable_evidence, evaluation_date
+        )
+        expected_metadata = {
+            "grader_models": grader_models,
+            "adjudicator_model": adjudicator,
+            "prompt_version": JUDGMENT_PROMPT_VERSION,
+            "evaluation_as_of": evaluation_date.isoformat(),
+            "input_sha256": text_digest(prompt),
+        }
+        judgments_file = article_dir / "judgments.json"
+        if cache_matches(judgments_file, expected_metadata):
+            continue
+        jobs.append((
+            article_dir, article, extraction, evidence, gradable_claims,
+            gradable_evidence, prompt, expected_metadata,
+        ))
+
+    if not jobs:
+        print("No articles to judge.")
+        return
+
+    print(f"Judging forecasts for {len(jobs)} articles with {graders} graders...")
+
+    def run_judgment_response(article_id, response_model, response_prompt, response_claims,
+                              response_evidence, role, grader_index=None):
+        input_sha256 = text_digest(response_prompt)
+        usage_context = {
+            "stage": "judge",
+            "role": role,
+            "article_id": article_id,
+            "prompt_version": JUDGMENT_PROMPT_VERSION,
+            "evaluation_as_of": evaluation_date.isoformat(),
+            "input_sha256": input_sha256,
+        }
+        if grader_index is not None:
+            usage_context["grader"] = grader_index
+        prior_usage = latest_matching_api_usage(
+            prior_judge_usage, "judge", response_model,
+            **{key: usage_context[key] for key in ("role", "article_id", "grader") if key in usage_context},
+        )
+        recovery_error = None
+        if prior_usage and prior_usage.get("input_sha256") == input_sha256:
+            try:
+                payload, api_metadata = retrieve_structured_response(
+                    client, prior_usage, response_model, include_web_sources=False
+                )
+                result = validate_judgments(payload, response_claims, evaluation_date)
+                _enforce_evidence_status(result, response_evidence)
+                return result, api_metadata
+            except Exception as exc:
+                recovery_error = f"{type(exc).__name__}: {exc}"
+
+        payload, api_metadata = run_structured_response(
+            client, response_model, response_prompt, JUDGMENT_SCHEMA,
+            "forecast_adjudication" if role == "adjudicator" else "forecast_judgments",
+            usage_log=usage_log,
+            usage_context=usage_context,
+        )
+        result = validate_judgments(payload, response_claims, evaluation_date)
+        _enforce_evidence_status(result, response_evidence)
+        api_metadata["input_sha256"] = input_sha256
+        if recovery_error:
+            api_metadata["recovery_error"] = recovery_error
+        return result, api_metadata
+
+    def judge_one(job):
+        (
+            article_dir, article, extraction, evidence, gradable_claims,
+            gradable_evidence, prompt, expected_metadata,
+        ) = job
+        claims = extraction["claims"]
+        grader_results = []
+        grader_metadata = []
+        if claims:
+            for grader_index, grader_model in enumerate(grader_models, start=1):
+                if gradable_claims:
+                    graded, api_metadata = run_judgment_response(
+                        article.item_id, grader_model, prompt, gradable_claims,
+                        gradable_evidence, "grader", grader_index,
+                    )
+                else:
+                    graded = {"judgments": []}
+                    api_metadata = None
+                result = complete_grader_judgments(graded, claims, evidence)
+                grader_results.append(result)
+                grader_metadata.append(api_metadata)
+
+            grader_maps = [
+                {item["claim_id"]: item["outcome"] for item in result["judgments"]}
+                for result in grader_results
+            ]
+            disputed_ids = {
+                claim["claim_id"]
+                for claim in claims
+                if len({grader_map[claim["claim_id"]] for grader_map in grader_maps}) > 1
+            }
+        else:
+            disputed_ids = set()
+
+        adjudication = None
+        adjudication_metadata = None
+        if disputed_ids:
+            disputed_claims = [claim for claim in claims if claim["claim_id"] in disputed_ids]
+            disputed_evidence = {
+                "claims": [item for item in evidence["claims"] if item["claim_id"] in disputed_ids]
+            }
+            prior_judgments = [
+                {
+                    "grader": index + 1,
+                    "judgments": [
+                        item for item in result["judgments"] if item["claim_id"] in disputed_ids
+                    ],
+                }
+                for index, result in enumerate(grader_results)
+            ]
+            prompt = build_judgment_prompt(
+                article, disputed_claims, disputed_evidence, evaluation_date, prior_judgments
+            )
+            adjudication, adjudication_metadata = run_judgment_response(
+                article.item_id, adjudicator, prompt, disputed_claims,
+                disputed_evidence, "adjudicator",
+            )
+
+        consensus = build_consensus(claims, evidence, grader_results, adjudication)
+        result = {
+            "schema_version": SCHEMA_VERSION,
+            "article_id": article.item_id,
+            "evaluation_as_of": evaluation_date.isoformat(),
+            "graders": grader_results,
+            "adjudication": adjudication,
+            "consensus": consensus,
+            "_meta": {
+                **expected_metadata,
+                "grader_models": grader_models,
+                "grader_responses": grader_metadata,
+                "adjudicator_model": adjudicator,
+                "adjudication_response": adjudication_metadata,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+            },
+        }
+        write_json(article_dir / "judgments.json", result)
+        return f"{len(consensus)} claims, {len(disputed_ids)} adjudicated"
+
+    run_article_jobs(jobs, judge_one, max_workers, "Judging")
+    update_run_manifest(
+        data_dir,
+        grader_models=grader_models,
+        adjudicator_model=adjudicator,
+        judgment_prompt_version=JUDGMENT_PROMPT_VERSION,
+        evaluation_as_of=evaluation_date.isoformat(),
+    )
+    print(f"\nJudging complete. Results in {data_dir}")
+
+
+def stage_analyze(target_date: str, model: str = "gpt-5.6-luna", max_workers: int = 40,
+                  graders: int = 2, adjudicator_model: str | None = None,
+                  as_of: date | None = None):
+    """Run the separated extraction, research, and judging stages."""
+    stage_extract(target_date, model, max_workers)
+    stage_research(target_date, model, max_workers, as_of)
+    stage_judge(target_date, model, max_workers, graders, adjudicator_model, as_of)
+
+
+def deduplicate_claims(claims: list[dict]) -> list[dict]:
+    """Deduplicate cumulative dated snapshots by stable claim identity."""
+    by_id = {}
+    for claim in claims:
+        claim_id = claim["claim_id"]
+        existing = by_id.get(claim_id)
+        if existing:
+            for field_name in ("comment_id", "author", "quote"):
+                if existing.get(field_name) != claim.get(field_name):
+                    raise ValueError(
+                        f"Claim identity changed {field_name} across snapshots: {claim_id}"
+                    )
+        if not existing or claim.get("evaluation_as_of", "") >= existing.get("evaluation_as_of", ""):
+            by_id[claim_id] = claim
+    return list(by_id.values())
+
+
+def is_attributable_author(author: str | None) -> bool:
+    """Return whether forecasts can be assigned to a distinct HN account."""
+    return bool(author and author != "[deleted]")
+
+
+def forecast_units(claims: list[dict]) -> list[dict]:
+    """Collapse correlated claims from one article/category into one scoring unit."""
+    groups = {}
+    for claim in deduplicate_claims(claims):
+        if claim.get("score") is None or not is_attributable_author(claim.get("author")):
+            continue
+        key = (claim["author"], claim["article_id"], claim["category"])
+        groups.setdefault(key, []).append(claim)
+
+    units = []
+    for (author, article_id, category), grouped_claims in groups.items():
+        units.append({
+            "author": author,
+            "article_id": article_id,
+            "category": category,
+            "score": sum(claim["score"] for claim in grouped_claims) / len(grouped_claims),
+            "claim_count": len(grouped_claims),
+            "claim_ids": [claim["claim_id"] for claim in grouped_claims],
+        })
+    return units
+
+
+def compute_user_stats(claims: list[dict]) -> list[dict]:
+    """Compute shrinkage estimates and approximate 95% intervals on bounded scores."""
+    unique_claims = deduplicate_claims(claims)
+    units = forecast_units(unique_claims)
+    if not units:
+        return []
+
+    global_probability = sum((unit["score"] + 1.0) / 2.0 for unit in units) / len(units)
+    global_probability = min(0.99, max(0.01, global_probability))
+    prior_alpha = global_probability * PRIOR_STRENGTH
+    prior_beta = (1.0 - global_probability) * PRIOR_STRENGTH
+
+    claims_by_author = {}
+    for claim in unique_claims:
+        if claim.get("score") is not None and is_attributable_author(claim.get("author")):
+            claims_by_author.setdefault(claim["author"], []).append(claim)
+    units_by_author = {}
+    for unit in units:
+        units_by_author.setdefault(unit["author"], []).append(unit)
+
+    stats = []
+    for author, author_units in units_by_author.items():
+        author_claims = claims_by_author[author]
+        probabilities = [(unit["score"] + 1.0) / 2.0 for unit in author_units]
+        alpha = prior_alpha + sum(probabilities)
+        beta = prior_beta + len(probabilities) - sum(probabilities)
+        posterior_probability = alpha / (alpha + beta)
+        posterior_variance = alpha * beta / ((alpha + beta) ** 2 * (alpha + beta + 1.0))
+        margin = 1.96 * math.sqrt(posterior_variance)
+        lower_probability = max(0.0, posterior_probability - margin)
+        upper_probability = min(1.0, posterior_probability + margin)
+        article_count = len({unit["article_id"] for unit in author_units})
+        topic_count = len({unit["category"] for unit in author_units})
+        eligible = (
+            len(author_units) >= MIN_RESOLVED_FORECASTS
+            and article_count >= MIN_DISTINCT_ARTICLES
+            and topic_count >= MIN_DISTINCT_TOPICS
+        )
+        stats.append({
+            "username": author,
+            "posterior_score": round(2.0 * posterior_probability - 1.0, 3),
+            "lower_bound": round(2.0 * lower_probability - 1.0, 3),
+            "upper_bound": round(2.0 * upper_probability - 1.0, 3),
+            "raw_score": round(sum(unit["score"] for unit in author_units) / len(author_units), 3),
+            "num_forecast_units": len(author_units),
+            "num_claims": len(author_claims),
+            "num_articles": article_count,
+            "num_topics": topic_count,
+            "eligible": eligible,
+            "claims": author_claims,
+        })
+
+    stats.sort(key=lambda item: (
+        not item["eligible"],
+        -item["lower_bound"],
+        -item["posterior_score"],
+        -item["num_forecast_units"],
+        item["username"].casefold(),
+    ))
+    return stats
 
 
 def stage_parse(target_date: str):
-    """Stage 4: Parse grades from all responses."""
+    """Stage 6: Materialize validated claim evaluations and a date-level corpus."""
     data_dir = get_data_dir(target_date)
-    all_grades = {}  # username -> list of {grade, rationale, article}
+    all_claims = []
+    all_insights = []
+    evaluation_dates = set()
+    seen_claim_ids = set()
+    pending_evaluations = []
+    stale_evaluations = []
 
     for article_dir in sorted(data_dir.iterdir()):
         if not article_dir.is_dir():
             continue
-
-        response_file = article_dir / "response.md"
-        grades_file = article_dir / "grades.json"
-        score_file = article_dir / "score.json"
-
-        if not response_file.exists():
+        judgments_file = article_dir / "judgments.json"
+        if not judgments_file.exists():
+            evaluation_file = article_dir / "evaluation.json"
+            if evaluation_file.exists():
+                stale_evaluations.append(evaluation_file)
             continue
 
-        response = response_file.read_text()
-        grades = parse_grades(response)  # Now returns {username: {grade, rationale}}
-        score = parse_interestingness_score(response)
+        article = Article(**read_json(article_dir / "meta.json"))
+        extraction = read_json(article_dir / "extraction.json")
+        judgments = read_json(judgments_file)
+        if extraction.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError(f"Unsupported extraction schema in {article_dir}")
+        if judgments.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError(f"Unsupported judgment schema in {article_dir}")
+        if extraction.get("article_id") != article.item_id:
+            raise ValueError(f"Extraction article mismatch in {article_dir}")
+        if judgments.get("article_id") != article.item_id:
+            raise ValueError(f"Judgment article mismatch in {article_dir}")
+        evaluation_as_of = judgments["evaluation_as_of"]
+        parse_date_value(evaluation_as_of, "evaluation_as_of")
+        evaluation_dates.add(evaluation_as_of)
 
-        with open(grades_file, 'w') as f:
-            json.dump(grades, f, indent=2)
+        article_claims = []
+        for claim in judgments["consensus"]:
+            if claim["claim_id"] in seen_claim_ids:
+                raise ValueError(f"Duplicate claim within date corpus: {claim['claim_id']}")
+            seen_claim_ids.add(claim["claim_id"])
+            record = {
+                **claim,
+                "article_id": article.item_id,
+                "article_title": article.title,
+                "hn_url": article.hn_url,
+                "snapshot_date": target_date,
+                "evaluation_as_of": evaluation_as_of,
+            }
+            article_claims.append(record)
+            all_claims.append(record)
 
-        with open(score_file, 'w') as f:
-            json.dump({"interestingness": score}, f, indent=2)
+        article_insights = [
+            {
+                **insight,
+                "article_id": article.item_id,
+                "article_title": article.title,
+                "hn_url": article.hn_url,
+                "snapshot_date": target_date,
+            }
+            for insight in extraction["insights"]
+        ]
+        all_insights.extend(article_insights)
+        evaluation = {
+            "schema_version": SCHEMA_VERSION,
+            "article_id": article.item_id,
+            "evaluation_as_of": evaluation_as_of,
+            "summary": extraction["summary"],
+            "interestingness": extraction["interestingness"],
+            "claims": article_claims,
+            "insights": article_insights,
+        }
+        resolved_count = sum(claim["score"] is not None for claim in article_claims)
+        pending_evaluations.append((
+            article_dir / "evaluation.json", evaluation, len(article_claims), resolved_count,
+        ))
 
-        item_id = article_dir.name
-        for username, grade_info in grades.items():
-            if username not in all_grades:
-                all_grades[username] = []
-            all_grades[username].append({
-                "grade": grade_info["grade"],
-                "rationale": grade_info["rationale"],
-                "article": item_id
-            })
+    if len(evaluation_dates) > 1:
+        raise ValueError(f"Mixed evaluation cutoffs in {data_dir}: {sorted(evaluation_dates)}")
 
-        score_str = f", score={score}" if score is not None else ""
-        print(f"Parsed {len(grades)} grades from {item_id}{score_str}")
+    for evaluation_file in stale_evaluations:
+        evaluation_file.unlink()
+    for evaluation_file, evaluation, claim_count, resolved_count in pending_evaluations:
+        write_json(evaluation_file, evaluation)
+        print(
+            f"Materialized {claim_count} claims ({resolved_count} resolved) "
+            f"from {evaluation['article_id']}"
+        )
 
-    # Save aggregated grades
-    agg_file = data_dir / "all_grades.json"
-    with open(agg_file, 'w') as f:
-        json.dump(all_grades, f, indent=2)
+    aggregate = {
+        "schema_version": SCHEMA_VERSION,
+        "evaluation_as_of": next(iter(evaluation_dates), None),
+        "claims": all_claims,
+        "insights": all_insights,
+    }
+    aggregate_file = data_dir / "all_claims.json"
+    write_json(aggregate_file, aggregate)
 
-    print(f"\nParsed grades saved to {agg_file}")
-
-    # Print summary
-    if all_grades:
-        print("\n--- Grade Summary ---")
-        user_gpas = []
-        for username, grades_list in all_grades.items():
-            gpas = [grade_to_numeric(g["grade"]) for g in grades_list]
-            avg_gpa = sum(gpas) / len(gpas)
-            user_gpas.append((username, avg_gpa, len(grades_list)))
-
-        user_gpas.sort(key=lambda x: x[1], reverse=True)
-        for username, gpa, count in user_gpas[:10]:
-            print(f"  {username}: {gpa:.2f} ({count} articles)")
+    stats = compute_user_stats(all_claims)
+    eligible_count = sum(item["eligible"] for item in stats)
+    print(f"\nStructured evaluations saved to {aggregate_file}")
+    print(f"Resolved track records: {len(stats)} users, {eligible_count} leaderboard-eligible")
 
 
 def stage_clean(target_date: str, stage: str | None = None, article_id: str | None = None):
@@ -719,27 +2141,26 @@ def stage_clean(target_date: str, stage: str | None = None, article_id: str | No
         print(f"No data directory for {target_date}")
         return
 
-    # Define what files each stage produces
     stage_files = {
         "fetch": ["meta.json", "article.txt", "article_error.txt", "comments.json"],
-        "prompt": ["prompt.md"],
-        "analyze": ["response.md"],
-        "parse": ["grades.json", "score.json"],
+        "prompt": ["extraction_prompt.md", "prompt.md"],
+        "extract": ["extraction.json", "response.md"],
+        "research": ["evidence.json"],
+        "judge": ["judgments.json"],
+        "parse": ["evaluation.json", "grades.json", "score.json"],
     }
-
-    # Stages and their downstream dependencies
-    stage_order = ["fetch", "prompt", "analyze", "parse", "render"]
+    stage_order = ["fetch", "prompt", "extract", "research", "judge", "parse"]
+    requested_stage = "extract" if stage == "analyze" else stage
 
     # Determine which stages to clean
-    if stage:
-        if stage not in stage_order:
+    if requested_stage:
+        if requested_stage not in stage_order:
             print(f"Unknown stage: {stage}")
             return
-        # Clean this stage and all downstream stages
-        stage_idx = stage_order.index(stage)
-        stages_to_clean = stage_order[stage_idx:-1]  # exclude render (it's just summary.html)
+        stage_idx = stage_order.index(requested_stage)
+        stages_to_clean = stage_order[stage_idx:]
     else:
-        stages_to_clean = stage_order[:-1]  # all except render
+        stages_to_clean = stage_order
 
     files_to_delete = set()
     for s in stages_to_clean:
@@ -768,24 +2189,29 @@ def stage_clean(target_date: str, stage: str | None = None, article_id: str | No
             if article_dir.exists() and not any(article_dir.iterdir()):
                 article_dir.rmdir()
 
-    # Clean top-level files
-    if not article_id:
-        if "fetch" in stages_to_clean:
-            frontpage = data_dir / "frontpage.json"
-            if frontpage.exists():
-                frontpage.unlink()
+    if not article_id and "fetch" in stages_to_clean:
+        for filename in ("frontpage.json", "search.json"):
+            search_file = data_dir / filename
+            if search_file.exists():
+                search_file.unlink()
                 deleted_count += 1
 
-        if "parse" in stages_to_clean:
-            all_grades = data_dir / "all_grades.json"
-            if all_grades.exists():
-                all_grades.unlink()
+    if "parse" in stages_to_clean:
+        for filename in ("all_claims.json", "all_grades.json"):
+            aggregate_file = data_dir / filename
+            if aggregate_file.exists():
+                aggregate_file.unlink()
                 deleted_count += 1
 
-        # Always clean summary.html if cleaning any stage
-        summary = data_dir / "summary.html"
-        if summary.exists():
-            summary.unlink()
+    for generated_file in (
+        data_dir / "run.json",
+        data_dir / "summary.html",
+        get_output_dir(target_date) / "index.html",
+        get_output_dir() / "index.html",
+        get_output_dir() / "hall-of-fame.html",
+    ):
+        if generated_file.exists():
+            generated_file.unlink()
             deleted_count += 1
 
     stage_desc = f"stage '{stage}' and downstream" if stage else "all stages"
@@ -805,51 +2231,109 @@ def get_all_output_dates() -> list[str]:
     return sorted(dates)
 
 
+def render_evaluation_html(evaluation: dict) -> str:
+    """Render a validated article evaluation with visible source citations."""
+    if not evaluation:
+        return '<p class="placeholder">No structured evaluation available.</p>'
+
+    parts = [
+        f'<p class="evaluation-cutoff">Evaluated through {html.escape(evaluation["evaluation_as_of"])}</p>',
+        f'<p class="evaluation-summary">{html.escape(evaluation.get("summary", ""))}</p>',
+    ]
+    claims = evaluation.get("claims", [])
+    if claims:
+        parts.append('<h2>Forecasts</h2><div class="claim-list">')
+        for claim in claims:
+            outcome = claim["outcome"]
+            outcome_label = outcome.replace("_", " ").title()
+            score = claim.get("score")
+            score_text = "unscored" if score is None else f"{score:+.1f}"
+            username = html.escape(claim["author"])
+            user_url = "https://news.ycombinator.com/user?id=" + urllib.parse.quote(claim["author"])
+            comment_url = "https://news.ycombinator.com/item?id=" + urllib.parse.quote(claim["comment_id"])
+            source_html = ""
+            sources = claim.get("sources", [])
+            if sources:
+                links = []
+                for source in sources:
+                    source_url = html.escape(source["url"], quote=True)
+                    source_title = html.escape(source["title"] or source["url"])
+                    source_date = f' ({html.escape(source["published_at"])})' if source["published_at"] else ""
+                    links.append(
+                        f'<li><a href="{source_url}" target="_blank" rel="noopener">'
+                        f'{source_title}</a>{source_date}</li>'
+                    )
+                source_html = (
+                    f'<details class="sources"><summary>Evidence ({len(sources)})</summary>'
+                    f'<ol>{"".join(links)}</ol></details>'
+                )
+            lead_time = claim.get("lead_years")
+            lead_html = f" &middot; {lead_time:.1f} years lead" if lead_time is not None else ""
+            parts.append(
+                f'<article class="claim-item outcome-{html.escape(outcome)}">'
+                f'<div class="claim-head"><span class="outcome">{outcome_label}</span>'
+                f'<span class="claim-score">{score_text}</span></div>'
+                f'<blockquote><a href="{comment_url}" target="_blank" rel="noopener">'
+                f'{html.escape(claim["quote"])}</a></blockquote>'
+                f'<p class="normalized-claim">{html.escape(claim["claim"])}</p>'
+                f'<p class="claim-result">{html.escape(claim.get("rationale", ""))}</p>'
+                f'<div class="claim-meta"><a href="{user_url}" target="_blank" rel="noopener">{username}</a>'
+                f' &middot; {html.escape(claim["category"])} &middot; confidence {claim["confidence"]:.0%}'
+                f'{lead_html}</div>{source_html}</article>'
+            )
+        parts.append("</div>")
+    else:
+        parts.append("<h2>Forecasts</h2><p>No explicit falsifiable forecasts were found.</p>")
+
+    insights = evaluation.get("insights", [])
+    if insights:
+        parts.append('<h2>Unscored insights</h2><div class="insight-list">')
+        for insight in insights:
+            comment_url = "https://news.ycombinator.com/item?id=" + urllib.parse.quote(insight["comment_id"])
+            parts.append(
+                '<article class="insight-item">'
+                f'<blockquote><a href="{comment_url}" target="_blank" rel="noopener">'
+                f'{html.escape(insight["quote"])}</a></blockquote>'
+                f'<p>{html.escape(insight["insight"])}</p>'
+                f'<div class="claim-meta">{html.escape(insight["author"])} &middot; '
+                f'{html.escape(insight["kind"].replace("_", " "))}</div></article>'
+            )
+        parts.append("</div>")
+    return "".join(parts)
+
+
 def stage_render(target_date: str, update_index: bool = True):
-    """Stage 5: Render HTML summary to output directory."""
+    """Stage 7: Render HTML summary to output directory."""
     data_dir = get_data_dir(target_date)
     output_dir = get_output_dir(target_date)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Load frontpage
     frontpage_file = data_dir / "frontpage.json"
-    with open(frontpage_file) as f:
+    with open(frontpage_file, encoding="utf-8") as f:
         articles = [Article(**a) for a in json.load(f)]
 
     # Collect all article data
     articles_data = []
     for article in articles:
         article_dir = data_dir / article.item_id
+        if not article_dir.is_dir():
+            continue
 
-        # Load response if available
-        response_file = article_dir / "response.md"
-        response = response_file.read_text() if response_file.exists() else ""
+        evaluation_file = article_dir / "evaluation.json"
+        evaluation = read_json(evaluation_file) if evaluation_file.exists() else {}
 
         # Load prompt if available
-        prompt_file = article_dir / "prompt.md"
-        prompt = prompt_file.read_text() if prompt_file.exists() else ""
+        prompt_file = article_dir / "extraction_prompt.md"
+        prompt = prompt_file.read_text(encoding="utf-8") if prompt_file.exists() else ""
 
-        # Load interestingness score if available
-        score_file = article_dir / "score.json"
-        score = None
-        if score_file.exists():
-            with open(score_file) as f:
-                score_data = json.load(f)
-                score = score_data.get("interestingness")
-
-        # Load grades if available
-        grades_file = article_dir / "grades.json"
-        grades = {}
-        if grades_file.exists():
-            with open(grades_file) as f:
-                grades = json.load(f)
+        score = evaluation.get("interestingness")
 
         articles_data.append({
             "article": article,
-            "response": response,
             "prompt": prompt,
             "score": score,
-            "grades": grades,
+            "evaluation_html": render_evaluation_html(evaluation),
         })
 
     # Get all dates for navigation
@@ -863,9 +2347,10 @@ def stage_render(target_date: str, update_index: bool = True):
 
     # Build HTML
     html_parts = [f"""<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>HN Time Capsule - {target_date}</title>
     <style>
         * {{ box-sizing: border-box; }}
@@ -929,19 +2414,13 @@ def stage_render(target_date: str, update_index: bool = True):
                               border-bottom: 1px solid #eee; }}
         .main .article-meta a {{ color: #0066cc; }}
         .analysis {{ font-size: 0.95em; line-height: 1.5; }}
-        .grades-section {{ background: #f9f9f9; padding: 15px; border-radius: 6px; margin-top: 20px; }}
-        .grade {{ display: inline-block; padding: 2px 8px; margin: 2px; border-radius: 3px; font-size: 0.8em; }}
-        .grade-a {{ background: #c6efce; color: #006100; }}
-        .grade-b {{ background: #ffeb9c; color: #9c5700; }}
-        .grade-c {{ background: #ffc7ce; color: #9c0006; }}
-        .grade-d, .grade-f {{ background: #f4cccc; color: #990000; }}
         .prompt-section {{ margin-top: 20px; }}
         .prompt-section summary {{ cursor: pointer; color: #0066cc; font-size: 0.9em; }}
         .prompt-content {{ white-space: pre-wrap; font-size: 0.85em; background: #f5f5f5;
                           padding: 15px; border-radius: 4px; margin-top: 10px; max-height: 400px; overflow-y: auto; }}
         .placeholder {{ color: #999; text-align: center; margin-top: 100px; }}
 
-        /* Markdown content styling */
+        /* Structured evaluation content */
         .analysis h1, .analysis h2, .analysis h3 {{ margin-top: 1.2em; margin-bottom: 0.4em; color: #333; }}
         .analysis h1 {{ font-size: 1.3em; border-bottom: 1px solid #eee; padding-bottom: 0.3em; }}
         .analysis h2 {{ font-size: 1.15em; }}
@@ -955,14 +2434,37 @@ def stage_render(target_date: str, update_index: bool = True):
         .analysis pre {{ background: #f5f5f5; padding: 0.8em; border-radius: 4px; overflow-x: auto; margin: 0.6em 0; }}
         .analysis pre code {{ background: none; padding: 0; }}
         .analysis hr {{ border: none; border-top: 1px solid #eee; margin: 1em 0; }}
+        .evaluation-cutoff {{ color: #777; font-size: 0.82em; margin: 0 0 8px; }}
+        .evaluation-summary {{ font-size: 1.02em; color: #333; }}
+        .claim-list, .insight-list {{ display: flex; flex-direction: column; gap: 12px; }}
+        .claim-item, .insight-item {{ border: 1px solid #e5e7eb; border-left: 4px solid #6b7280;
+                                    border-radius: 6px; padding: 14px; background: #fff; }}
+        .claim-item.outcome-true, .claim-item.outcome-mostly_true {{ border-left-color: #15803d; }}
+        .claim-item.outcome-false, .claim-item.outcome-mostly_false {{ border-left-color: #b91c1c; }}
+        .claim-head {{ display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }}
+        .outcome {{ font-weight: 700; text-transform: uppercase; font-size: 0.78em; }}
+        .claim-score {{ margin-left: auto; font-variant-numeric: tabular-nums; font-weight: 700; }}
+        .claim-item blockquote, .insight-item blockquote {{ margin: 0 0 8px; padding-left: 10px;
+                                                          border-left: 2px solid #d1d5db; color: #555; }}
+        .claim-item blockquote a, .insight-item blockquote a {{ color: inherit; text-decoration: none; }}
+        .normalized-claim {{ font-weight: 600; }}
+        .claim-result {{ color: #444; }}
+        .claim-meta {{ color: #777; font-size: 0.8em; }}
+        .claim-meta a, .sources a {{ color: #0066cc; }}
+        .sources {{ margin-top: 10px; font-size: 0.85em; }}
+        @media (max-width: 760px) {{
+            body {{ height: auto; overflow: auto; }}
+            .container {{ display: block; height: auto; }}
+            .sidebar {{ width: 100%; min-width: 0; max-height: 42vh; border-right: 0; border-bottom: 1px solid #ddd; }}
+            .main {{ padding: 22px 16px; overflow: visible; }}
+        }}
     </style>
-    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 </head>
 <body>
     <div class="container">
         <div class="sidebar">
             <h1><a href="../index.html">HN Time Capsule</a></h1>
-            <h2>{target_date} (10 years ago)</h2>
+            <h2>AI stories through {target_date}</h2>
             <div class="nav">
                 {f'<a href="../{prev_date}/index.html">&larr; {prev_date}</a>' if prev_date else '<span class="disabled">&larr; prev</span>'}
                 <span>|</span>
@@ -1000,50 +2502,21 @@ def stage_render(target_date: str, update_index: bool = True):
     </div>
 
     <script>
-    // Configure marked for tighter output
-    marked.setOptions({ breaks: false, gfm: true });
-
-    // Preprocess markdown to remove excessive whitespace
-    function cleanMarkdown(md) {
-        return md
-            .replace(/  +$/gm, '')
-            .replace(/\\n\\n\\n+/g, '\\n\\n');
-    }
-
     const articles = [""")
 
     # JavaScript data
     for i, data in enumerate(articles_data):
         article = data["article"]
-        response = data["response"]
         prompt = data["prompt"]
-        grades = data["grades"]
         score = data["score"]
-
-        # Build grades HTML
-        grade_html = ""
-        if grades:
-            # Handle both old format (username: "grade") and new format (username: {grade, rationale})
-            def get_grade(item):
-                val = item[1]
-                if isinstance(val, dict):
-                    return val.get("grade", "")
-                return val
-            sorted_grades = sorted(grades.items(), key=lambda x: -grade_to_numeric(get_grade(x)))
-            for username, grade_info in sorted_grades[:20]:
-                grade = get_grade((username, grade_info))
-                if not grade:
-                    continue
-                grade_class = f"grade-{grade[0].lower()}"
-                grade_html += f'<span class="grade {grade_class}">{html.escape(username)}: {grade}</span> '
+        evaluation_html = data["evaluation_html"]
 
         # Escape for JS
-        title_js = json.dumps(article.title)
+        title_js = json.dumps(html.escape(article.title))
         url_js = json.dumps(article.url)
         hn_url_js = json.dumps(article.hn_url)
-        response_js = json.dumps(html.escape(response))
         prompt_js = json.dumps(html.escape(prompt))
-        grade_html_js = json.dumps(grade_html)
+        evaluation_html_js = json.dumps(evaluation_html)
 
         html_parts.append(f"""
         {{
@@ -1054,9 +2527,8 @@ def stage_render(target_date: str, update_index: bool = True):
             points: {article.points},
             comments: {article.comment_count},
             score: {json.dumps(score)},
-            response: {response_js},
             prompt: {prompt_js},
-            grades: {grade_html_js}
+            evaluation: {evaluation_html_js}
         }},""")
 
     html_parts.append("""
@@ -1079,9 +2551,8 @@ def stage_render(target_date: str, update_index: bool = True):
                 <a href="${a.url}" target="_blank">Original Article</a> &middot;
                 <a href="${a.hn_url}" target="_blank">HN Discussion</a>
             </div>
-            ${a.grades ? `<div class="grades-section"><strong>Grades:</strong> ${a.grades}</div>` : ''}
-            <div class="analysis">${a.response ? marked.parse(cleanMarkdown(a.response)) : '<em>No analysis available</em>'}</div>
-            ${a.prompt ? `<details class="prompt-section"><summary>View LLM prompt</summary><div class="prompt-content">${a.prompt}</div></details>` : ''}
+            <div class="analysis">${a.evaluation}</div>
+            ${a.prompt ? `<details class="prompt-section"><summary>View extraction input</summary><div class="prompt-content">${a.prompt}</div></details>` : ''}
         `;
 
         // Update URL hash without scrolling
@@ -1122,7 +2593,7 @@ def stage_render(target_date: str, update_index: bool = True):
 </html>""")
 
     output_file = output_dir / "index.html"
-    with open(output_file, 'w') as f:
+    with open(output_file, 'w', encoding="utf-8") as f:
         f.write("\n".join(html_parts))
 
     print(f"Rendered HTML to {output_file}")
@@ -1155,9 +2626,10 @@ def stage_render_index():
         stage_render(d, update_index=False)
 
     html = """<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>HN Time Capsule</title>
     <style>
         * { box-sizing: border-box; }
@@ -1184,8 +2656,9 @@ def stage_render_index():
 <body>
     <h1>HN Time Capsule</h1>
     <p class="intro">
-        LLMs revisit Hacker News frontpages from 10 years ago (December 2015), with the benefit of hindsight.
-        Each day's articles and comments are analyzed by ChatGPT 5.1 (with thinking + browser tool) to compare what was said to what actually happened and users are graded on how prescient they were in retrospect. 30 articles per front page and 31 of them => 930 GPT 5.1 Thinking calls led to total cost of ~$60.
+        An LLM revisits Hacker News stories about AI and artificial intelligence, with the benefit of hindsight.
+        Explicit forecasts are compared with cited outcomes, then eligible commenters are ranked by
+        uncertainty-adjusted track records. Lead time is reported separately from accuracy.
     </p>
     <h2>Browse by User</h2>
     <a href="hall-of-fame.html" class="hall-of-fame-link">Hall of Fame</a>
@@ -1197,7 +2670,7 @@ def stage_render_index():
         html += f"""        <li>
             <a href="{d}/index.html">
                 <div class="date">{d}</div>
-                <div class="desc">10 years ago today</div>
+                <div class="desc">AI story search cutoff</div>
             </a>
         </li>
 """
@@ -1207,7 +2680,7 @@ def stage_render_index():
 </html>"""
 
     output_file = output_base / "index.html"
-    with open(output_file, 'w') as f:
+    with open(output_file, 'w', encoding="utf-8") as f:
         f.write(html)
 
     print(f"Rendered index to {output_file} ({len(all_dates)} dates)")
@@ -1217,269 +2690,277 @@ def stage_render_index():
 
 
 def stage_render_hall_of_fame():
-    """Render the Hall of Fame page aggregating all user grades across all dates."""
+    """Render resolved forecast track records across all dated snapshots."""
     output_base = get_output_dir()
+    output_base.mkdir(parents=True, exist_ok=True)
     data_base = Path("data")
+    all_claims = []
+    if data_base.exists():
+        for date_dir in sorted(data_base.iterdir()):
+            aggregate_file = date_dir / "all_claims.json"
+            if not date_dir.is_dir() or not aggregate_file.exists():
+                continue
+            aggregate = read_json(aggregate_file)
+            if aggregate.get("schema_version") != SCHEMA_VERSION:
+                raise ValueError(f"Unsupported claim schema in {aggregate_file}")
+            all_claims.extend(aggregate.get("claims", []))
 
-    # Collect all grades from all dates
-    all_user_grades = {}  # username -> list of {grade, rationale, article, date, article_title, hn_url}
+    unique_claims = deduplicate_claims(all_claims)
+    user_stats = compute_user_stats(unique_claims)
+    eligible_users = [user for user in user_stats if user["eligible"]]
+    provisional_users = [user for user in user_stats if not user["eligible"]]
+    standout_claims = sorted(
+        (
+            claim for claim in unique_claims
+            if (claim.get("score") or 0) > 0 and is_attributable_author(claim.get("author"))
+        ),
+        key=lambda claim: (
+            -claim["score"],
+            -(claim.get("lead_years") or 0),
+            -claim.get("confidence", 0),
+            claim["claim_id"],
+        ),
+    )[:20]
 
-    if not data_base.exists():
-        print("No data directory found.")
-        return
+    def claim_html(claim: dict) -> str:
+        analysis_url = (
+            f'{html.escape(claim["snapshot_date"], quote=True)}/index.html'
+            f'#article-{html.escape(claim["article_id"], quote=True)}'
+        )
+        comment_url = "https://news.ycombinator.com/item?id=" + urllib.parse.quote(claim["comment_id"])
+        lead_years = claim.get("lead_years")
+        lead_text = f"{lead_years:.1f} years early" if lead_years is not None else "lead time unavailable"
+        source_links = []
+        for source in claim.get("sources", [])[:3]:
+            source_links.append(
+                f'<a href="{html.escape(source["url"], quote=True)}" target="_blank" rel="noopener">'
+                f'{html.escape(source.get("title") or source["url"])}</a>'
+            )
+        sources_html = " &middot; ".join(source_links) or "No cited sources"
+        return (
+            '<article class="claim">'
+            f'<div class="claim-title"><a href="{analysis_url}">{html.escape(claim["article_title"])}</a>'
+            f'<span class="score">{claim["score"]:+.1f}</span></div>'
+            f'<blockquote><a href="{comment_url}" target="_blank" rel="noopener">'
+            f'{html.escape(claim["quote"])}</a></blockquote>'
+            f'<p>{html.escape(claim["rationale"])}</p>'
+            f'<div class="meta">{html.escape(claim["author"])} &middot; '
+            f'{html.escape(claim["category"])} &middot; {lead_text} &middot; '
+            f'{claim["confidence"]:.0%} confidence</div>'
+            f'<div class="sources">{sources_html}</div></article>'
+        )
 
-    for date_dir in sorted(data_base.iterdir()):
-        if not date_dir.is_dir():
-            continue
-
-        frontpage_file = date_dir / "frontpage.json"
-        all_grades_file = date_dir / "all_grades.json"
-
-        if not all_grades_file.exists():
-            continue
-
-        # Load frontpage for article titles
-        article_info = {}
-        if frontpage_file.exists():
-            with open(frontpage_file) as f:
-                for article in json.load(f):
-                    article_info[article["item_id"]] = {
-                        "title": article["title"],
-                        "hn_url": article["hn_url"]
-                    }
-
-        # Load grades
-        with open(all_grades_file) as f:
-            grades_data = json.load(f)
-
-        target_date = date_dir.name
-        for username, grade_list in grades_data.items():
-            if username not in all_user_grades:
-                all_user_grades[username] = []
-
-            for g in grade_list:
-                article_id = g["article"]
-                info = article_info.get(article_id, {})
-                all_user_grades[username].append({
-                    "grade": g["grade"],
-                    "rationale": g.get("rationale", ""),
-                    "article_id": article_id,
-                    "date": target_date,
-                    "article_title": info.get("title", f"Article {article_id}"),
-                    "hn_url": info.get("hn_url", f"https://news.ycombinator.com/item?id={article_id}")
-                })
-
-    if not all_user_grades:
-        print("No grades found to render.")
-        return
-
-    # Calculate stats for each user
-    user_stats = []
-    all_gpas = []  # Collect all GPAs for global mean
-    for username, grades in all_user_grades.items():
-        gpas = [grade_to_numeric(g["grade"]) for g in grades]
-        all_gpas.extend(gpas)
-        avg_gpa = sum(gpas) / len(gpas)
-        user_stats.append({
-            "username": username,
-            "avg_gpa": avg_gpa,
-            "num_grades": len(grades),
-            "grades": grades
-        })
-
-    # Filter to users with at least 3 grades
-    user_stats = [u for u in user_stats if u["num_grades"] >= 3]
-
-    # Bayesian weighted rating (IMDB formula)
-    # weighted = (v * R + m * C) / (v + m)
-    # v = number of votes, R = user's average, m = prior weight, C = global mean
-    global_mean = sum(all_gpas) / len(all_gpas) if all_gpas else 3.0
-    m = 3  # Prior weight - effectively adds 3 "average" votes to each user
-
-    for u in user_stats:
-        v = u["num_grades"]
-        R = u["avg_gpa"]
-        u["weighted_gpa"] = (v * R + m * global_mean) / (v + m)
-
-    # Sort by weighted GPA (highest first)
-    user_stats.sort(key=lambda x: -x["weighted_gpa"])
-
-    # Generate HTML
-    def grade_color(grade: str) -> str:
-        """Return background color for a grade with +/- variations."""
-        # Color mapping: each grade has base, plus, minus variants
-        colors = {
-            'A+': '#15803d',  # dark green
-            'A':  '#22c55e',  # green
-            'A-': '#4ade80',  # light green
-            'A−': '#4ade80',  # light green (unicode minus)
-            'B+': '#1d4ed8',  # dark blue
-            'B':  '#3b82f6',  # blue
-            'B-': '#60a5fa',  # light blue
-            'B−': '#60a5fa',  # light blue (unicode minus)
-            'C+': '#d97706',  # dark amber
-            'C':  '#f59e0b',  # amber
-            'C-': '#fbbf24',  # light amber
-            'C−': '#fbbf24',  # light amber (unicode minus)
-            'D+': '#ea580c',  # dark orange
-            'D':  '#f97316',  # orange
-            'D-': '#fb923c',  # light orange
-            'D−': '#fb923c',  # light orange (unicode minus)
-            'F':  '#ef4444',  # red
-        }
-        return colors.get(grade, '#6b7280')  # gray fallback
+    def user_html(user: dict, rank: int) -> str:
+        username = html.escape(user["username"])
+        user_url = "https://news.ycombinator.com/user?id=" + urllib.parse.quote(user["username"])
+        interval = f'{user["lower_bound"]:+.2f} to {user["upper_bound"]:+.2f}'
+        return (
+            '<article class="user">'
+            f'<div class="rank">#{rank}</div><div><h3><a href="{user_url}" target="_blank" '
+            f'rel="noopener">{username}</a></h3>'
+            f'<p>{user["num_forecast_units"]} independent forecast units across '
+            f'{user["num_articles"]} articles and {user["num_topics"]} topics</p></div>'
+            f'<div class="rating"><strong>{user["posterior_score"]:+.2f}</strong>'
+            f'<span>95% interval {interval}</span></div></article>'
+        )
 
     page_html = """<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Hall of Fame - HN Time Capsule</title>
     <style>
         *{box-sizing:border-box}
-        body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:1000px;margin:0 auto;padding:40px 20px;line-height:1.6}
-        h1{color:#ff6600}
-        .i{color:#666;margin-bottom:30px}
-        .b{margin-bottom:20px}
-        .b a{color:#ff6600;text-decoration:none}
-        .b a:hover{text-decoration:underline}
-        .uc{background:#f9fafb;border-radius:8px;padding:20px;margin-bottom:20px;border:1px solid #e5e7eb}
-        .uh{display:flex;align-items:center;gap:15px;margin-bottom:15px}
-        .un{font-size:1.25em;font-weight:600}
-        .un a{color:#333;text-decoration:none}
-        .un a:hover{color:#ff6600}
-        .us{color:#666;font-size:0.9em}
-        .ag{background:#ff6600;color:white;padding:4px 10px;border-radius:4px;font-weight:600;font-size:0.9em}
-        .gl{display:flex;flex-direction:column;gap:10px}
-        .gi{display:flex;align-items:flex-start;gap:12px;padding:10px;background:white;border-radius:6px;border:1px solid #e5e7eb}
-        .gb{min-width:36px;height:36px;display:flex;align-items:center;justify-content:center;border-radius:6px;color:white;font-weight:700;font-size:0.85em}
-        .gc{flex:1}
-        .ga{font-weight:500;margin-bottom:4px}
-        .ga a{color:#333;text-decoration:none}
-        .ga a:hover{color:#ff6600}
-        .gr{color:#666;font-size:0.9em;font-style:italic}
-        .gm{font-size:0.8em;color:#999;margin-top:4px}
-        .gm a{color:#ff6600;text-decoration:none}
-        .gm a:hover{text-decoration:underline}
-        .rk{font-size:1.5em;font-weight:700;color:#d1d5db;min-width:40px}
-        .rk.g{color:#fbbf24}
-        .rk.s{color:#9ca3af}
-        .rk.z{color:#d97706}
+        body{font-family:Georgia,'Times New Roman',serif;max-width:1040px;margin:0 auto;padding:40px 20px;line-height:1.55;color:#252525;background:#faf9f6}
+        a{color:#b44b18} h1{font-size:2.2rem;margin-bottom:6px} h2{margin-top:42px;border-bottom:1px solid #d8d4cc;padding-bottom:8px}
+        .intro,.method{color:#625f58;max-width:780px}.back{font-family:Verdana,sans-serif;font-size:.82rem}.empty{padding:18px;border:1px solid #d8d4cc;background:#fff}
+        .user{display:grid;grid-template-columns:56px 1fr auto;gap:16px;align-items:center;padding:16px 0;border-bottom:1px solid #dedbd4}
+        .user h3,.user p{margin:0}.user p,.meta,.sources{font-family:Verdana,sans-serif;font-size:.76rem;color:#706d66}.rank{font-size:1.45rem;color:#9a958b}
+        .rating{text-align:right}.rating strong{display:block;font-size:1.35rem}.rating span{display:block;font-family:Verdana,sans-serif;font-size:.7rem;color:#706d66}
+        .claim{background:#fff;border:1px solid #dedbd4;border-radius:6px;padding:16px;margin:12px 0}.claim-title{display:flex;gap:12px;font-weight:700}.score{margin-left:auto;color:#166534}
+        blockquote{margin:12px 0;padding-left:12px;border-left:3px solid #ff6600;color:#4b4944}blockquote a{color:inherit;text-decoration:none}.sources{margin-top:8px}
+        table{width:100%;border-collapse:collapse;background:#fff}th,td{text-align:left;padding:9px;border-bottom:1px solid #dedbd4}th{font-family:Verdana,sans-serif;font-size:.72rem;color:#625f58}
+        @media(max-width:650px){body{padding:24px 15px}.user{grid-template-columns:38px 1fr}.rating{grid-column:2;text-align:left}table{font-size:.82rem}}
     </style>
 </head>
 <body>
-    <div class="b"><a href="index.html">&larr; Back to dates</a></div>
+    <div class="back"><a href="index.html">&larr; Back to dates</a></div>
     <h1>Hall of Fame</h1>
-    <p class="i">
-        The most prescient Hacker News commenters, ranked by their average grade across all analyzed threads.
-        Grades are assigned by an LLM evaluating how well each comment predicted the future with 10 years of hindsight.
+    <p class="intro">
+        Resolved, falsifiable forecasts from historical Hacker News discussions. Track records are ranked
+        by the lower bound of a shrinkage-adjusted 95% interval; lead time is reported separately.
+    </p>
+    <p class="method">
+        Eligibility requires at least five resolved forecast units across three articles and three topics.
+        Multiple claims by one person in the same article and topic count as one unit. Repeated dated
+        snapshots are deduplicated by claim identity.
     </p>
 """
 
-    for i, user in enumerate(user_stats):
-        rank = i + 1
-        rank_class = ""
-        if rank == 1:
-            rank_class = "g"
-        elif rank == 2:
-            rank_class = "s"
-        elif rank == 3:
-            rank_class = "z"
+    page_html += "<h2>Qualified track records</h2>"
+    if eligible_users:
+        page_html += "".join(user_html(user, rank) for rank, user in enumerate(eligible_users, 1))
+    else:
+        page_html += '<p class="empty">No commenter has enough independent resolved forecasts to qualify yet.</p>'
 
-        # Format GPA as letter grade equivalent (use weighted GPA for ranking/display)
-        gpa = user["weighted_gpa"]
-        if gpa >= 3.85:
-            gpa_letter = "A"
-        elif gpa >= 3.5:
-            gpa_letter = "A-"
-        elif gpa >= 3.15:
-            gpa_letter = "B+"
-        elif gpa >= 2.85:
-            gpa_letter = "B"
-        elif gpa >= 2.5:
-            gpa_letter = "B-"
-        elif gpa >= 2.15:
-            gpa_letter = "C+"
-        elif gpa >= 1.85:
-            gpa_letter = "C"
-        elif gpa >= 1.5:
-            gpa_letter = "C-"
-        elif gpa >= 1.15:
-            gpa_letter = "D+"
-        elif gpa >= 0.85:
-            gpa_letter = "D"
-        else:
-            gpa_letter = "F"
+    page_html += "<h2>Standout individual forecasts</h2>"
+    if standout_claims:
+        page_html += "".join(claim_html(claim) for claim in standout_claims)
+    else:
+        page_html += '<p class="empty">No positively resolved forecasts have been materialized yet.</p>'
 
-        hn_user_url = f"https://news.ycombinator.com/user?id={html.escape(user['username'])}"
-
-        page_html += f"""<div class="uc"><div class="uh"><div class="rk {rank_class}">#{rank}</div><div class="un"><a href="{hn_user_url}" target="_blank">{html.escape(user['username'])}</a></div><div class="ag">{gpa_letter} ({gpa:.2f})</div><div class="us">{user['num_grades']} grade{"s" if user['num_grades'] > 1 else ""}</div></div><div class="gl">"""
-
-        # Sort grades by grade (best first)
-        sorted_grades = sorted(user["grades"], key=lambda g: -grade_to_numeric(g["grade"]))
-
-        for g in sorted_grades:
-            color = grade_color(g["grade"])
-            rationale_part = f'<div class="gr">"{html.escape(g["rationale"])}"</div>' if g["rationale"] else ""
-            analysis_url = f"{g['date']}/index.html#article-{g['article_id']}"
-
-            page_html += f"""<div class="gi"><div class="gb" style="background:{color}">{g['grade']}</div><div class="gc"><div class="ga"><a href="{analysis_url}">{html.escape(g['article_title'])}</a></div>{rationale_part}<div class="gm"><a href="{analysis_url}">View</a> &middot; <a href="{g['hn_url']}" target="_blank">HN</a> &middot; {g['date']}</div></div></div>"""
-
-        page_html += """</div></div>
-"""
+    page_html += "<h2>Provisional track records</h2>"
+    if provisional_users:
+        page_html += "<table><thead><tr><th>User</th><th>Estimate</th><th>95% interval</th><th>Units</th><th>Articles</th><th>Topics</th></tr></thead><tbody>"
+        for user in provisional_users:
+            username = html.escape(user["username"])
+            user_url = "https://news.ycombinator.com/user?id=" + urllib.parse.quote(user["username"])
+            page_html += (
+                f'<tr><td><a href="{user_url}" target="_blank" rel="noopener">{username}</a></td>'
+                f'<td>{user["posterior_score"]:+.2f}</td>'
+                f'<td>{user["lower_bound"]:+.2f} to {user["upper_bound"]:+.2f}</td>'
+                f'<td>{user["num_forecast_units"]}</td><td>{user["num_articles"]}</td>'
+                f'<td>{user["num_topics"]}</td></tr>'
+            )
+        page_html += "</tbody></table>"
+    else:
+        page_html += '<p class="empty">No resolved commenter track records are available yet.</p>'
 
     page_html += """</body>
 </html>"""
 
     output_file = output_base / "hall-of-fame.html"
-    with open(output_file, 'w') as f:
+    with open(output_file, 'w', encoding="utf-8") as f:
         f.write(page_html)
 
-    print(f"Rendered Hall of Fame to {output_file} ({len(user_stats)} users)")
+    print(
+        f"Rendered Hall of Fame to {output_file} "
+        f"({len(eligible_users)} qualified, {len(provisional_users)} provisional users)"
+    )
 
 
 # -----------------------------------------------------------------------------
 # CLI
 # -----------------------------------------------------------------------------
 
+def stage_cost(target_date: str) -> dict:
+    """Write and print cumulative metered API usage and disclosures for a dataset."""
+    data_dir = get_data_dir(target_date)
+    summary = summarize_api_usage(
+        data_dir / "api_usage.jsonl", data_dir / "unmetered_api_usage.json"
+    )
+    write_json(data_dir / "cost.json", summary)
+    totals = summary["totals"]
+    print(
+        f"Metered API cost: ${totals['estimated_cost_usd']:.6f} across "
+        f"{totals['responses']} responses and {totals['web_search_calls']} web searches"
+    )
+    for stage, values in sorted(summary["stages"].items()):
+        print(
+            f"  {stage}: {values['responses']} responses, "
+            f"${values['estimated_cost_usd']:.6f}"
+        )
+    if totals["unpriced_responses"]:
+        print(f"  Warning: {totals['unpriced_responses']} responses use unknown pricing")
+    if summary.get("unmetered"):
+        unmetered = summary["unmetered"]
+        print(
+            f"  Unmetered historical use: {unmetered['responses']} responses "
+            f"excluded from cost ({unmetered['scope']})"
+        )
+    return summary
+
 def main():
     import argparse
 
     parser = argparse.ArgumentParser(description="HN Time Capsule Pipeline")
-    parser.add_argument("stage", choices=["fetch", "prompt", "analyze", "parse", "render", "render-index", "all", "clean"],
-                        help="Pipeline stage to run")
-    parser.add_argument("--date", default=None, help="Target date (YYYY-MM-DD), defaults to 10 years ago")
+    parser.add_argument(
+        "stage",
+        choices=[
+            "fetch", "prompt", "extract", "research", "judge", "analyze",
+            "parse", "render", "render-index", "cost", "all", "clean",
+        ],
+        help="Pipeline stage to run (analyze runs extract, research, and judge)",
+    )
+    parser.add_argument("--date", default=SEARCH_END_DATE.isoformat(),
+                        help="Inclusive AI story search end date from 2015-02-14 through 2020-02-14")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of articles (for testing)")
-    parser.add_argument("--model", default="gpt-5.1", help="OpenAI model for analysis")
-    parser.add_argument("--workers", type=int, default=15, help="Number of parallel workers for analysis")
-    parser.add_argument("--clean-stage", choices=["fetch", "prompt", "analyze", "parse"],
+    parser.add_argument("--model", default="gpt-5.6-luna", help="OpenAI model for analysis")
+    parser.add_argument(
+        "--workers", type=int, default=40,
+        help="Number of parallel workers for analysis (default: 40)",
+    )
+    parser.add_argument("--graders", type=int, default=2, help="Independent graders per forecast (minimum: 2)")
+    parser.add_argument("--adjudicator-model", help="Model used to adjudicate grader disagreements")
+    parser.add_argument("--as-of", default=date.today().isoformat(),
+                        help="Evidence cutoff date recorded in evaluation artifacts (YYYY-MM-DD)")
+    parser.add_argument("--clean-stage",
+                        choices=["fetch", "prompt", "extract", "research", "judge", "analyze", "parse"],
                         help="For clean: only clean this stage and downstream (default: all)")
     parser.add_argument("--article", help="For clean: only clean specific article by item_id")
 
     args = parser.parse_args()
 
-    if args.date:
-        target_date = args.date
-    else:
-        today = date.today()
-        target_date = today.replace(year=today.year - 10).isoformat()
+    target_date = args.date
+    try:
+        parsed_target_date = date.fromisoformat(target_date)
+        evaluation_date = date.fromisoformat(args.as_of)
+    except ValueError as exc:
+        parser.error(f"dates must use YYYY-MM-DD: {exc}")
+    if not SEARCH_START_DATE <= parsed_target_date <= SEARCH_END_DATE:
+        parser.error(
+            f"--date must be between {SEARCH_START_DATE.isoformat()} and "
+            f"{SEARCH_END_DATE.isoformat()}"
+        )
+    if evaluation_date < parsed_target_date:
+        parser.error("--as-of cannot be earlier than --date")
+    if evaluation_date > date.today():
+        parser.error("--as-of cannot be in the future")
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
+    if args.graders < 2:
+        parser.error("--graders must be at least 2")
 
     print(f"Target date: {target_date}\n")
 
     if args.stage == "clean":
         stage_clean(target_date, args.clean_stage, args.article)
+    elif args.stage == "cost":
+        stage_cost(target_date)
     elif args.stage == "render-index":
         stage_render_index()
-    else:
-        if args.stage == "fetch" or args.stage == "all":
-            stage_fetch(target_date, args.limit)
-        if args.stage == "prompt" or args.stage == "all":
-            stage_prompt(target_date)
-        if args.stage == "analyze" or args.stage == "all":
-            stage_analyze(target_date, args.model, args.workers)
-        if args.stage == "parse" or args.stage == "all":
-            stage_parse(target_date)
-        if args.stage == "render" or args.stage == "all":
-            stage_render(target_date)  # This also calls stage_render_index()
+    elif args.stage == "fetch":
+        stage_fetch(target_date, args.limit)
+    elif args.stage == "prompt":
+        stage_prompt(target_date)
+    elif args.stage == "extract":
+        stage_extract(target_date, args.model, args.workers)
+    elif args.stage == "research":
+        stage_research(target_date, args.model, args.workers, evaluation_date)
+    elif args.stage == "judge":
+        stage_judge(
+            target_date, args.model, args.workers, args.graders,
+            args.adjudicator_model, evaluation_date,
+        )
+    elif args.stage == "analyze":
+        stage_analyze(
+            target_date, args.model, args.workers, args.graders,
+            args.adjudicator_model, evaluation_date,
+        )
+    elif args.stage == "parse":
+        stage_parse(target_date)
+    elif args.stage == "render":
+        stage_render(target_date)
+    elif args.stage == "all":
+        stage_fetch(target_date, args.limit)
+        stage_prompt(target_date)
+        stage_analyze(
+            target_date, args.model, args.workers, args.graders,
+            args.adjudicator_model, evaluation_date,
+        )
+        stage_parse(target_date)
+        stage_render(target_date)
 
 
 if __name__ == "__main__":

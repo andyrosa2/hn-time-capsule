@@ -1,7 +1,7 @@
 [project]
 name = "hn-time-capsule"
 version = "0.1.0"
-description = "Add your description here"
+description = "Evidence-grounded evaluation of historical AI forecasts on Hacker News"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

@@ -1,0 +1,677 @@
+import json
+import os
+import tempfile
+import unittest
+from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+
+import pipeline
+
+
+@contextmanager
+def working_directory(path: Path):
+    previous = Path.cwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
+
+
+def sample_article(item_id: str = "story-1") -> pipeline.Article:
+    return pipeline.Article(
+        rank=1,
+        title="A historical AI forecast",
+        url="https://example.com/article",
+        hn_url=f"https://news.ycombinator.com/item?id={item_id}",
+        points=500,
+        author="submitter",
+        comment_count=2,
+        item_id=item_id,
+        published_at="2018-01-01T00:00:00Z",
+        topic="capabilities",
+    )
+
+
+def sample_comments() -> list[pipeline.Comment]:
+    return [
+        pipeline.Comment(
+            id="comment-1",
+            author="forecaster",
+            text="Within five years, systems will pass this benchmark.",
+            created_at="2018-01-02T00:00:00Z",
+        )
+    ]
+
+
+def extraction_payload(comment_id: str = "comment-1", claim: str | None = None) -> dict:
+    return {
+        "summary": "A benchmark discussion.",
+        "interestingness": 8,
+        "claims": [{
+            "comment_id": comment_id,
+            "span_ids": ["s1"],
+            "claim": claim or "AI systems will pass the benchmark by 2023.",
+            "category": "capabilities",
+            "horizon": "2023",
+        }],
+        "insights": [],
+    }
+
+
+def validated_claim() -> dict:
+    result = pipeline.validate_extraction(
+        extraction_payload(), sample_comments(), sample_article()
+    )
+    return result["claims"][0]
+
+
+def evidence_payload(claim_id: str) -> dict:
+    return {
+        "claims": [{
+            "claim_id": claim_id,
+            "research_status": "sufficient",
+            "outcome_summary": "Two independent reports document the result.",
+            "resolution_date": "2023-06-01",
+            "sources": [
+                {
+                    "url": "https://one.example/report",
+                    "title": "First report",
+                    "published_at": "2023-06-01",
+                    "excerpt": "The benchmark was passed.",
+                },
+                {
+                    "url": "https://two.example/study",
+                    "title": "Independent study",
+                    "published_at": "2023-06-02",
+                    "excerpt": "The result was reproduced.",
+                },
+            ],
+        }]
+    }
+
+
+def consulted_sources() -> list[dict]:
+    return [
+        {"url": "https://one.example/report#results", "title": "First report"},
+        {"url": "https://two.example/study", "title": "Independent study"},
+    ]
+
+
+def ranking_claim(index: int, article_id: str, category: str, score: float = 1.0) -> dict:
+    return {
+        "claim_id": f"comment-{index}:claim-{index}",
+        "comment_id": f"comment-{index}",
+        "author": "forecaster",
+        "comment_created_at": "2018-01-01T00:00:00Z",
+        "quote": f"Forecast quote {index}",
+        "claim": f"Forecast {index}",
+        "category": category,
+        "horizon": "2025",
+        "outcome": "true" if score > 0 else "false",
+        "score": score,
+        "confidence": 0.9,
+        "resolution_date": "2025-01-01",
+        "lead_years": 7.0,
+        "rationale": "The cited outcome matches the forecast.",
+        "decision_source": "agreement",
+        "research_status": "sufficient",
+        "outcome_summary": "The forecast resolved.",
+        "sources": [{
+            "url": "https://one.example/report",
+            "title": "Outcome report",
+            "published_at": "2025-01-01",
+            "excerpt": "Resolved.",
+        }],
+        "article_id": article_id,
+        "article_title": f"Article {article_id}",
+        "hn_url": f"https://news.ycombinator.com/item?id={article_id}",
+        "snapshot_date": "2020-02-14",
+        "evaluation_as_of": "2026-01-01",
+    }
+
+
+class ExtractionTests(unittest.TestCase):
+    def test_prompt_hides_identity_and_engagement(self):
+        prompt = pipeline.generate_prompt(
+            sample_article(), "Article text", None, sample_comments()
+        )
+        self.assertIn("comment_id=comment-1", prompt)
+        self.assertIn("span_id=s1", prompt)
+        self.assertNotIn("forecaster", prompt)
+        self.assertNotIn("submitter", prompt)
+        self.assertNotIn("500", prompt)
+
+    def test_extraction_reconstructs_quote_from_ordered_source_spans(self):
+        comments = sample_comments()
+        comments[0].text = (
+            "Context first. An irrelevant aside. "
+            "Within five years, systems will pass this benchmark."
+        )
+        payload = extraction_payload()
+        payload["claims"][0]["span_ids"] = ["s1", "s3"]
+
+        result = pipeline.validate_extraction(payload, comments, sample_article())
+
+        self.assertEqual(
+            result["claims"][0]["quote"],
+            "Context first. [...] Within five years, systems will pass this benchmark.",
+        )
+
+    def test_extraction_joins_real_identity_and_uses_source_stable_id(self):
+        first = pipeline.validate_extraction(
+            extraction_payload(claim="The benchmark will be passed by 2023."),
+            sample_comments(),
+            sample_article(),
+        )
+        second = pipeline.validate_extraction(
+            extraction_payload(claim="Systems will clear the benchmark before 2024."),
+            sample_comments(),
+            sample_article(),
+        )
+        self.assertEqual(first["claims"][0]["author"], "forecaster")
+        self.assertEqual(first["claims"][0]["claim_id"], second["claims"][0]["claim_id"])
+
+    def test_extraction_rejects_unknown_comment(self):
+        with self.assertRaisesRegex(ValueError, "Unknown comment_id"):
+            pipeline.validate_extraction(
+                extraction_payload(comment_id="invented"),
+                sample_comments(),
+                sample_article(),
+            )
+
+    def test_extraction_rejects_reused_source_quote(self):
+        payload = extraction_payload()
+        payload["claims"].append({**payload["claims"][0], "claim": "A second paraphrase."})
+        with self.assertRaisesRegex(ValueError, "Duplicate extracted claim"):
+            pipeline.validate_extraction(payload, sample_comments(), sample_article())
+
+    def test_extraction_repair_prompt_preserves_error_and_rejected_payload(self):
+        payload = extraction_payload()
+        repair = pipeline.build_extraction_repair_prompt(
+            "original prompt", payload, ValueError("valid span_ids are ['s1']")
+        )
+
+        self.assertIn("original prompt", repair)
+        self.assertIn("valid span_ids are ['s1']", repair)
+        self.assertIn('"comment_id": "comment-1"', repair)
+        self.assertIn("Return the complete extraction again", repair)
+
+    def test_extraction_fallback_skips_only_invalid_insights(self):
+        payload = extraction_payload()
+        payload["insights"] = [{
+            "comment_id": "comment-1",
+            "span_ids": ["s999"],
+            "insight": "Malformed unscored observation.",
+            "kind": "other",
+        }]
+
+        result = pipeline.validate_extraction(
+            payload, sample_comments(), sample_article(), allow_invalid_insights=True
+        )
+
+        self.assertEqual(len(result["claims"]), 1)
+        self.assertEqual(result["insights"], [])
+        self.assertIn("Skipped invalid insight", result["warnings"][0])
+
+
+class EvidenceAndJudgmentTests(unittest.TestCase):
+    def test_api_usage_cost_includes_cache_writes_and_web_searches(self):
+        record = pipeline.api_usage_record({
+            "id": "response-1",
+            "model": "gpt-5.6-luna",
+            "service_tier": "default",
+            "usage": {
+                "input_tokens": 1000,
+                "input_tokens_details": {
+                    "cached_tokens": 100,
+                    "cache_write_tokens": 200,
+                },
+                "output_tokens": 300,
+                "output_tokens_details": {"reasoning_tokens": 50},
+            },
+            "output": [
+                {"type": "web_search_call"},
+                {"type": "web_search_call"},
+                {"type": "message"},
+            ],
+        }, {"stage": "research", "article_id": "story-1"})
+
+        self.assertEqual(record["uncached_input_tokens"], 700)
+        self.assertEqual(record["web_search_calls"], 2)
+        self.assertAlmostEqual(record["estimated_cost_usd"], 0.020552)
+
+    def test_cost_summary_includes_unmetered_disclosure(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            root = Path(temporary_dir)
+            disclosure = {
+                "responses": 9,
+                "estimated_cost_usd": None,
+                "scope": "pre-meter trial",
+            }
+            (root / "unmetered.json").write_text(json.dumps(disclosure))
+
+            result = pipeline.summarize_api_usage(
+                root / "usage.jsonl", root / "unmetered.json"
+            )
+
+        self.assertEqual(result["unmetered"], disclosure)
+
+    def test_judgment_prompt_excludes_identity_and_api_metadata(self):
+        claim = validated_claim()
+        evidence = pipeline.validate_evidence(
+            evidence_payload(claim["claim_id"]),
+            [claim],
+            date(2026, 1, 1),
+            consulted_sources(),
+        )
+        evidence["_meta"] = {"response_id": "must-not-reach-the-grader"}
+        prompt = pipeline.build_judgment_prompt(
+            sample_article(), [claim], evidence, date(2026, 1, 1)
+        )
+        self.assertNotIn("forecaster", prompt)
+        self.assertNotIn("must-not-reach-the-grader", prompt)
+        self.assertIn("Two independent reports", prompt)
+
+    def test_evidence_requires_consulted_independent_dated_sources(self):
+        claim = validated_claim()
+        sources = consulted_sources()
+        sources[1]["url"] = "http://www.two.example/study/"
+        result = pipeline.validate_evidence(
+            evidence_payload(claim["claim_id"]),
+            [claim],
+            date(2026, 1, 1),
+            sources,
+        )
+        self.assertEqual(result["claims"][0]["research_status"], "sufficient")
+        self.assertEqual(len(result["claims"][0]["sources"]), 2)
+
+    def test_evidence_accepts_safe_partial_source_dates(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["sources"][0]["published_at"] = "2023"
+        payload["claims"][0]["sources"][1]["published_at"] = "2023-06"
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["sources"][0]["published_at"], "2023")
+
+    def test_evidence_drops_ambiguous_partial_date_at_cutoff(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["sources"][0]["published_at"] = "2026"
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 6, 1), consulted_sources()
+        )
+
+        self.assertEqual(len(result["claims"][0]["sources"]), 1)
+        self.assertEqual(result["claims"][0]["research_status"], "insufficient")
+
+    def test_evidence_matches_canonical_slug_by_stable_content_id(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["sources"][0]["url"] = (
+            "https://apnews.com/article/privacy-7fb3c19fa7f664bde5c5be259f8b23ee"
+        )
+        consulted = consulted_sources()
+        consulted[0]["url"] = (
+            "https://apnews.com/article/7fb3c19fa7f664bde5c5be259f8b23ee"
+        )
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted
+        )
+
+        self.assertEqual(len(result["claims"][0]["sources"]), 2)
+
+    def test_evidence_repairs_unique_one_character_claim_id(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["claim_id"] = claim["claim_id"][:-1] + "0"
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["claim_id"], claim["claim_id"])
+        self.assertIn("Repaired claim_id", result["warnings"][0])
+
+    def test_evidence_repairs_unique_two_edit_claim_id(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        wrong_id = list(claim["claim_id"])
+        for index in (-1, -2):
+            wrong_id[index] = "0" if wrong_id[index] != "0" else "1"
+        payload["claims"][0]["claim_id"] = "".join(wrong_id)
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["claim_id"], claim["claim_id"])
+
+    def test_evidence_repairs_sole_unmatched_id_in_same_comment(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["claim_id"] = f"{claim['comment_id']}:ffffffffffffffff"
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["claim_id"], claim["claim_id"])
+
+    def test_one_domain_sufficient_evidence_is_downgraded(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["sources"] = payload["claims"][0]["sources"][:1]
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(result["claims"][0]["research_status"], "insufficient")
+
+    def test_latest_api_usage_records_prefers_latest_matching_response(self):
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            ledger = Path(temporary_dir) / "api_usage.jsonl"
+            records = [
+                {"stage": "research", "article_id": "story-1", "model": "gpt-5.6-luna", "response_id": "old"},
+                {"stage": "extract", "article_id": "story-1", "model": "gpt-5.6-luna", "response_id": "other-stage"},
+                {"stage": "research", "article_id": "story-1", "model": "gpt-5.6-luna", "response_id": "new"},
+            ]
+            ledger.write_text("".join(json.dumps(record) + "\n" for record in records))
+
+            result = pipeline.latest_api_usage_records(ledger, "research", "gpt-5.6-luna")
+
+        self.assertEqual(result["story-1"]["response_id"], "new")
+
+    def test_insufficient_claim_gets_deterministic_unresolved_judgments(self):
+        claim = validated_claim()
+        evidence = evidence_payload(claim["claim_id"])
+        evidence["claims"][0]["research_status"] = "insufficient"
+
+        result = pipeline.complete_grader_judgments(
+            {"judgments": []}, [claim], evidence
+        )
+
+        self.assertEqual(result["judgments"][0]["outcome"], "unresolved")
+        self.assertEqual(result["judgments"][0]["confidence"], 1.0)
+
+    def test_evidence_drops_unconsulted_source(self):
+        claim = validated_claim()
+        result = pipeline.validate_evidence(
+            evidence_payload(claim["claim_id"]),
+            [claim],
+            date(2026, 1, 1),
+            consulted_sources()[:1],
+        )
+
+        self.assertEqual(len(result["claims"][0]["sources"]), 1)
+        self.assertEqual(result["claims"][0]["research_status"], "insufficient")
+        self.assertTrue(any("not returned by web search" in warning for warning in result["warnings"]))
+
+    def test_evidence_drops_source_after_cutoff(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["sources"][1]["published_at"] = "2027-01-01"
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertEqual(len(result["claims"][0]["sources"]), 1)
+        self.assertEqual(result["claims"][0]["research_status"], "insufficient")
+
+    def test_invalid_resolution_date_is_removed_and_downgraded(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["resolution_date"] = "2015-2017"
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), consulted_sources()
+        )
+
+        self.assertIsNone(result["claims"][0]["resolution_date"])
+        self.assertEqual(result["claims"][0]["research_status"], "insufficient")
+
+    def test_resolved_judgment_without_date_becomes_unresolved(self):
+        claim = validated_claim()
+        payload = {
+            "judgments": [{
+                "claim_id": claim["claim_id"],
+                "outcome": "true",
+                "confidence": 0.9,
+                "resolution_date": None,
+                "rationale": "Resolved.",
+            }]
+        }
+        result = pipeline.validate_judgments(payload, [claim], date(2026, 1, 1))
+
+        self.assertEqual(result["judgments"][0]["outcome"], "unresolved")
+        self.assertIn("no resolution date", result["warnings"][0])
+
+    def test_judgment_repairs_sole_unmatched_id_in_same_comment(self):
+        claim = validated_claim()
+        payload = {
+            "judgments": [{
+                "claim_id": f"{claim['comment_id']}:ffffffffffffffff",
+                "outcome": "true",
+                "confidence": 0.9,
+                "resolution_date": "2023-06-01",
+                "rationale": "Resolved.",
+            }]
+        }
+
+        result = pipeline.validate_judgments(payload, [claim], date(2026, 1, 1))
+
+        self.assertEqual(result["judgments"][0]["claim_id"], claim["claim_id"])
+
+    def test_consensus_derives_symmetric_score_and_lead_time(self):
+        claim = validated_claim()
+        evidence = pipeline.validate_evidence(
+            evidence_payload(claim["claim_id"]),
+            [claim],
+            date(2026, 1, 1),
+            consulted_sources(),
+        )
+        judgment_payload = {
+            "judgments": [{
+                "claim_id": claim["claim_id"],
+                "outcome": "true",
+                "confidence": 0.8,
+                "resolution_date": "2023-06-01",
+                "rationale": "The benchmark was passed within the forecast horizon.",
+            }]
+        }
+        judgment = pipeline.validate_judgments(
+            judgment_payload, [claim], date(2026, 1, 1)
+        )
+        result = pipeline.build_consensus([claim], evidence, [judgment, judgment])
+        self.assertEqual(result[0]["score"], 1.0)
+        self.assertEqual(result[0]["decision_source"], "agreement")
+        self.assertGreater(result[0]["lead_years"], 5)
+
+
+class RankingAndLifecycleTests(unittest.TestCase):
+    def test_search_uses_narrow_ai_terms(self):
+        self.assertEqual(pipeline.SEARCH_TERMS, (
+            "ai",
+            '"artificial intelligence"',
+            '"machine learning"',
+            '"deep learning"',
+            '"neural network"',
+            '"language model"',
+            "gpt",
+            "transformer",
+            "robot",
+            '"self-driving"',
+        ))
+        self.assertIsNotNone(
+            pipeline.AI_TITLE_PATTERN.search("An artificial intelligence breakthrough")
+        )
+        for excluded_title in (
+            "A general workflow automation service",
+            "An autonomous vehicle startup",
+            "Advances in computer vision",
+            "A new voice cloning service",
+            "Detecting deepfakes",
+        ):
+            self.assertIsNone(pipeline.AI_TITLE_PATTERN.search(excluded_title))
+
+    def test_deleted_accounts_are_not_combined_into_a_ranked_user(self):
+        claims = [
+            {**ranking_claim(index, f"a{index}", "capabilities"), "author": "[deleted]"}
+            for index in range(1, 7)
+        ]
+        self.assertEqual(pipeline.compute_user_stats(claims), [])
+
+    def test_mixed_cutoffs_fail_before_materialized_files_change(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            data_dir = root / "data" / "2020-02-14"
+            for index, cutoff in enumerate(("2025-01-01", "2026-01-01"), start=1):
+                article = sample_article(f"story-{index}")
+                article_dir = data_dir / article.item_id
+                article_dir.mkdir(parents=True)
+                pipeline.write_json(article_dir / "meta.json", pipeline.asdict(article))
+                pipeline.write_json(article_dir / "extraction.json", {
+                    "schema_version": pipeline.SCHEMA_VERSION,
+                    "article_id": article.item_id,
+                    "summary": "Summary",
+                    "interestingness": 5,
+                    "claims": [],
+                    "insights": [],
+                })
+                pipeline.write_json(article_dir / "judgments.json", {
+                    "schema_version": pipeline.SCHEMA_VERSION,
+                    "article_id": article.item_id,
+                    "evaluation_as_of": cutoff,
+                    "consensus": [],
+                })
+                (article_dir / "evaluation.json").write_text("sentinel", encoding="utf-8")
+
+            with working_directory(root), self.assertRaisesRegex(ValueError, "Mixed evaluation cutoffs"):
+                pipeline.stage_parse("2020-02-14")
+
+            for index in (1, 2):
+                evaluation_file = data_dir / f"story-{index}" / "evaluation.json"
+                self.assertEqual(evaluation_file.read_text(encoding="utf-8"), "sentinel")
+            self.assertFalse((data_dir / "all_claims.json").exists())
+
+    def test_stale_search_index_is_refreshed_once(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            data_dir = root / "data" / "2020-02-14"
+            data_dir.mkdir(parents=True)
+            (data_dir / "frontpage.json").write_text("[]", encoding="utf-8")
+
+            with working_directory(root), patch(
+                "pipeline.search_hn_stories", return_value=[]
+            ) as search:
+                pipeline.stage_fetch("2020-02-14", limit=0)
+                search.assert_called_once_with(date(2020, 2, 14))
+
+            self.assertEqual(
+                pipeline.read_json(data_dir / "search.json"),
+                pipeline.search_cache_metadata(date(2020, 2, 14)),
+            )
+
+            with working_directory(root), patch("pipeline.search_hn_stories") as search:
+                pipeline.stage_fetch("2020-02-14", limit=0)
+                search.assert_not_called()
+
+    def test_comment_cache_requires_nested_timestamps(self):
+        current = [{
+            "id": "1",
+            "created_at": "2018-01-01T00:00:00Z",
+            "children": [{"id": "2", "created_at": "2018-01-02T00:00:00Z", "children": []}],
+        }]
+        self.assertTrue(pipeline.comments_have_timestamps(current))
+        del current[0]["children"][0]["created_at"]
+        self.assertFalse(pipeline.comments_have_timestamps(current))
+
+    def test_ranking_deduplicates_snapshots_and_collapses_correlated_claims(self):
+        claims = [
+            ranking_claim(1, "a1", "capabilities"),
+            ranking_claim(2, "a1", "adoption"),
+            ranking_claim(3, "a2", "labor"),
+            ranking_claim(4, "a2", "economics"),
+            ranking_claim(5, "a3", "safety"),
+            ranking_claim(6, "a1", "capabilities"),
+        ]
+        older_duplicate = {**claims[0], "score": -1.0, "evaluation_as_of": "2025-01-01"}
+        stats = pipeline.compute_user_stats([older_duplicate, *claims])
+        self.assertEqual(len(stats), 1)
+        self.assertTrue(stats[0]["eligible"])
+        self.assertEqual(stats[0]["num_forecast_units"], 5)
+        self.assertEqual(stats[0]["num_claims"], 6)
+        self.assertEqual(stats[0]["raw_score"], 1.0)
+
+    def test_cache_rejects_changed_input_hash(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            cache_file = Path(temporary_directory) / "artifact.json"
+            pipeline.write_json(cache_file, {"_meta": {"input_sha256": "first"}})
+            self.assertTrue(pipeline.cache_matches(cache_file, {"input_sha256": "first"}))
+            with self.assertRaisesRegex(RuntimeError, "Stale cache"):
+                pipeline.cache_matches(cache_file, {"input_sha256": "second"})
+
+    def test_article_clean_invalidates_aggregate_and_reports(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            article_dir = root / "data" / "2020-02-14" / "story-1"
+            article_dir.mkdir(parents=True)
+            for filename in ("extraction.json", "evidence.json", "judgments.json", "evaluation.json"):
+                (article_dir / filename).write_text("{}", encoding="utf-8")
+            data_dir = article_dir.parent
+            (data_dir / "all_claims.json").write_text("{}", encoding="utf-8")
+            (data_dir / "run.json").write_text("{}", encoding="utf-8")
+            output_dir = root / "output" / "2020-02-14"
+            output_dir.mkdir(parents=True)
+            (output_dir / "index.html").write_text("stale", encoding="utf-8")
+
+            with working_directory(root):
+                pipeline.stage_clean("2020-02-14", "research", "story-1")
+
+            self.assertTrue((article_dir / "extraction.json").exists())
+            self.assertFalse((article_dir / "evidence.json").exists())
+            self.assertFalse((article_dir / "judgments.json").exists())
+            self.assertFalse((article_dir / "evaluation.json").exists())
+            self.assertFalse((data_dir / "all_claims.json").exists())
+            self.assertFalse((output_dir / "index.html").exists())
+
+    def test_hall_of_fame_renders_claim_records_without_legacy_grades(self):
+        claims = [
+            ranking_claim(1, "a1", "capabilities"),
+            ranking_claim(2, "a1", "adoption"),
+            ranking_claim(3, "a2", "labor"),
+            ranking_claim(4, "a2", "economics"),
+            ranking_claim(5, "a3", "safety"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            data_dir = root / "data" / "2020-02-14"
+            data_dir.mkdir(parents=True)
+            (data_dir / "all_claims.json").write_text(json.dumps({
+                "schema_version": pipeline.SCHEMA_VERSION,
+                "evaluation_as_of": "2026-01-01",
+                "claims": claims,
+                "insights": [],
+            }), encoding="utf-8")
+
+            with working_directory(root):
+                pipeline.stage_render_hall_of_fame()
+
+            report = (root / "output" / "hall-of-fame.html").read_text(encoding="utf-8")
+            self.assertIn("Qualified track records", report)
+            self.assertIn("forecaster", report)
+            self.assertIn("95% interval", report)
+            self.assertNotIn("age-weighted", report)
+            self.assertNotIn("Final grades", report)
+
+
+if __name__ == "__main__":
+    unittest.main()
