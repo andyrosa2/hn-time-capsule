@@ -247,6 +247,24 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
         self.assertEqual(missing["sources"], [])
         self.assertIn("Filled omitted evidence claim", result["warnings"][0])
 
+    def test_evidence_recovery_discards_duplicate_before_filling_omission(self):
+        claims = [validated_claim(), {**validated_claim(), "claim_id": "comment-2:missing"}]
+        payload = evidence_payload(claims[0]["claim_id"])
+        payload["claims"].append({**payload["claims"][0]})
+
+        result = pipeline.validate_evidence(
+            payload, claims, date(2026, 1, 1), consulted_sources(), fill_missing=True
+        )
+
+        self.assertEqual(
+            [item["claim_id"] for item in result["claims"]],
+            [claims[0]["claim_id"], "comment-2:missing"],
+        )
+        self.assertTrue(any("Discarded duplicate evidence claim" in warning
+                            for warning in result["warnings"]))
+        self.assertTrue(any("Filled omitted evidence claim" in warning
+                            for warning in result["warnings"]))
+
     def test_api_usage_cost_includes_cache_writes_and_web_searches(self):
         record = pipeline.api_usage_record({
             "id": "response-1",
@@ -271,6 +289,120 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
         self.assertEqual(record["uncached_input_tokens"], 700)
         self.assertEqual(record["web_search_calls"], 2)
         self.assertAlmostEqual(record["estimated_cost_usd"], 0.020552)
+
+    def test_openrouter_usage_uses_reported_cost_and_server_search_count(self):
+        record = pipeline.api_usage_record({
+            "id": "generation-1",
+            "model": "deepseek/deepseek-v4-pro",
+            "usage": {
+                "input_tokens": 1200,
+                "output_tokens": 300,
+                "cost": 0.012345,
+                "server_tool_use_details": {"web_search_requests": 4},
+            },
+            "output": [],
+        }, {"provider": "openrouter"})
+
+        self.assertEqual(record["web_search_calls"], 4)
+        self.assertEqual(record["estimated_cost_usd"], 0.012345)
+
+    def test_openrouter_response_parses_text_and_all_consulted_sources(self):
+        raw_response = {
+            "output": [
+                {
+                    "type": "openrouter:web_search",
+                    "action": {"sources": [{"url": "https://one.example/a"}]},
+                },
+                {
+                    "type": "message",
+                    "content": [{
+                        "type": "output_text",
+                        "text": '{"value":7}',
+                        "annotations": [{
+                            "type": "url_citation",
+                            "url": "https://two.example/b",
+                            "title": "Second source",
+                        }],
+                    }],
+                },
+            ],
+        }
+
+        self.assertEqual(pipeline.raw_response_output_text(raw_response), '{"value":7}')
+        self.assertEqual(
+            {source["url"] for source in pipeline.raw_response_consulted_sources(raw_response)},
+            {"https://one.example/a", "https://two.example/b"},
+        )
+
+    def test_openrouter_formats_malformed_non_web_output(self):
+        malformed = {
+            "id": "generation-malformed",
+            "status": "completed",
+            "model": "deepseek/deepseek-v4-pro",
+            "usage": {"cost": 0.02},
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": "```json\n{value: 7}\n```"}],
+            }],
+        }
+        formatted = {
+            "id": "generation-formatted",
+            "status": "completed",
+            "model": "deepseek/deepseek-v4-pro",
+            "usage": {"cost": 0.01},
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": '{"value":7}'}],
+            }],
+        }
+        schema = {
+            "type": "object",
+            "properties": {"value": {"type": "integer"}},
+            "required": ["value"],
+            "additionalProperties": False,
+        }
+
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            usage_log = Path(temporary_dir) / "api_usage.jsonl"
+            with patch.object(
+                pipeline, "post_openrouter_response", side_effect=[malformed, formatted]
+            ):
+                payload, metadata = pipeline.run_openrouter_structured_response(
+                    "deepseek/deepseek-v4-pro", "extract", schema, "sample",
+                    False, usage_log, {"stage": "extract", "article_id": "story-1"},
+                )
+            records = pipeline.load_api_usage_records(usage_log)
+            cached = json.loads(Path(records[0]["response_cache"]).read_text())
+
+        self.assertEqual(payload, {"value": 7})
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[1]["stage"], "extract_format")
+        self.assertEqual(metadata["formatter"]["response_id"], "generation-formatted")
+        self.assertEqual(cached["normalized_output_text"], '{"value":7}')
+
+    def test_openrouter_ledgers_and_rejects_incomplete_response(self):
+        incomplete = {
+            "id": "generation-incomplete",
+            "status": "incomplete",
+            "model": "deepseek/deepseek-v4-pro",
+            "usage": {"cost": 0.03},
+            "output": [],
+        }
+
+        with tempfile.TemporaryDirectory() as temporary_dir:
+            usage_log = Path(temporary_dir) / "api_usage.jsonl"
+            with patch.object(pipeline, "post_openrouter_response", return_value=incomplete):
+                with self.assertRaisesRegex(RuntimeError, "Incomplete OpenRouter response"):
+                    pipeline.run_openrouter_structured_response(
+                        "deepseek/deepseek-v4-pro", "extract", {}, "sample",
+                        False, usage_log, {"stage": "extract", "article_id": "story-1"},
+                    )
+            record = pipeline.load_api_usage_records(usage_log)[0]
+            self.assertEqual(record["estimated_cost_usd"], 0.03)
+            with self.assertRaisesRegex(RuntimeError, "Stored OpenRouter response is not complete"):
+                pipeline.retrieve_structured_response(
+                    None, record, "deepseek/deepseek-v4-pro", include_web_sources=False
+                )
 
     def test_cost_summary_includes_unmetered_disclosure(self):
         with tempfile.TemporaryDirectory() as temporary_dir:
@@ -744,6 +876,11 @@ class RankingAndLifecycleTests(unittest.TestCase):
                 article_dir = data_dir / article_id
                 article_dir.mkdir()
                 pipeline.write_json(article_dir / "meta.json", {"item_id": article_id})
+                (article_dir / "article.txt").write_text("Readable article", encoding="utf-8")
+                pipeline.write_json(article_dir / "comments.json", [])
+            unreadable_dir = data_dir / "article-2"
+            (unreadable_dir / "article.txt").write_text("", encoding="utf-8")
+            pipeline.write_json(unreadable_dir / "comments.json", [{"text": "HN context"}])
             usage = pipeline.api_usage_record({
                 "id": "response-1",
                 "model": "gpt-5.6-luna",
@@ -761,9 +898,14 @@ class RankingAndLifecycleTests(unittest.TestCase):
             self.assertIn("Wall-clock time: 1m 05s", report)
             self.assertIn("Estimated API cost: $0.010320", report)
             self.assertIn("Coverage: 3 stories, 5 forecasts, 5 resolved (100.0%), 1 insight", report)
+            self.assertIn(
+                "Source access: 2 readable article bodies, 1 unavailable (1 evaluated from HN comments)",
+                report,
+            )
             self.assertIn("Leaderboard (qualified)", report)
             self.assertIn("1. forecaster", report)
             self.assertEqual(result["eligible_forecasters"], 1)
+            self.assertEqual(result["unreadable_articles"], 1)
             self.assertTrue((data_dir / "cost.json").exists())
 
 

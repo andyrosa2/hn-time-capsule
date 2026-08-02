@@ -15,7 +15,9 @@ import html
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import threading
 import time
 import urllib.request
@@ -102,6 +104,12 @@ MODEL_PRICING = {
     },
 }
 API_USAGE_LOCK = threading.Lock()
+API_BUDGET_CONDITION = threading.Condition(API_USAGE_LOCK)
+DATA_ROOT = Path("data")
+OUTPUT_ROOT = Path("output")
+MAX_API_COST_USD = None
+RESERVED_API_COST_USD = 0.0
+OPENROUTER_REQUEST_RESERVATION_USD = 0.50
 
 FORECAST_CATEGORIES = (
     "capabilities",
@@ -191,16 +199,19 @@ def api_usage_record(raw_response: dict, context: dict | None = None) -> dict:
     cache_write_tokens = int(input_details.get("cache_write_tokens") or 0)
     uncached_input_tokens = max(0, input_tokens - cached_tokens - cache_write_tokens)
     output_tokens = int(usage.get("output_tokens") or 0)
-    web_search_calls = sum(
-        output.get("type") == "web_search_call"
+    server_tool_use = usage.get("server_tool_use_details") or usage.get("server_tool_use") or {}
+    web_search_calls = int(server_tool_use.get("web_search_requests") or sum(
+        output.get("type") in {"web_search_call", "openrouter:web_search"}
         for output in raw_response.get("output", [])
-    )
+    ))
     model = str(raw_response.get("model") or "")
     service_tier = str(raw_response.get("service_tier") or "default")
     rate_key = next((key for key in MODEL_PRICING if model.startswith(key)), None)
     estimated_cost = None
     context_band = "long" if input_tokens > LONG_CONTEXT_THRESHOLD else "short"
-    if rate_key and service_tier in {"default", "auto"}:
+    if isinstance(usage.get("cost"), (int, float)):
+        estimated_cost = float(usage["cost"])
+    elif rate_key and service_tier in {"default", "auto"}:
         rates = MODEL_PRICING[rate_key][context_band]
         estimated_cost = (
             uncached_input_tokens * rates["input"]
@@ -235,6 +246,35 @@ def append_api_usage(path: Path, record: dict) -> None:
     with API_USAGE_LOCK:
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+
+def reserve_api_budget(usage_log: Path, reservation: float) -> None:
+    """Reserve room under the configured run-level cost ceiling."""
+    global RESERVED_API_COST_USD
+    if MAX_API_COST_USD is None:
+        return
+    with API_BUDGET_CONDITION:
+        while True:
+            spent = summarize_api_usage(usage_log)["totals"]["estimated_cost_usd"]
+            if spent + reservation > MAX_API_COST_USD:
+                raise RuntimeError(
+                    f"API cost limit reached: spent=${spent:.6f}, "
+                    f"reserved=${RESERVED_API_COST_USD:.2f}, limit=${MAX_API_COST_USD:.2f}"
+                )
+            if spent + RESERVED_API_COST_USD + reservation <= MAX_API_COST_USD:
+                RESERVED_API_COST_USD += reservation
+                return
+            API_BUDGET_CONDITION.wait()
+
+
+def release_api_budget(reservation: float) -> None:
+    """Release a request reservation after its actual cost is recorded."""
+    global RESERVED_API_COST_USD
+    if MAX_API_COST_USD is None:
+        return
+    with API_BUDGET_CONDITION:
+        RESERVED_API_COST_USD = max(0.0, RESERVED_API_COST_USD - reservation)
+        API_BUDGET_CONDITION.notify_all()
 
 
 def summarize_api_usage(path: Path, unmetered_path: Path | None = None) -> dict:
@@ -1031,6 +1071,16 @@ def validate_evidence(payload: dict, claims: list[dict], as_of: date,
     expected_ids = {claim["claim_id"] for claim in claims}
     records, warnings = repair_unique_record_ids(records, expected_ids)
     if fill_missing:
+        unique_records = []
+        seen_ids = set()
+        for record in records:
+            claim_id = str(record.get("claim_id", ""))
+            if claim_id in seen_ids:
+                warnings.append(f"Discarded duplicate evidence claim {claim_id!r}")
+                continue
+            seen_ids.add(claim_id)
+            unique_records.append(record)
+        records = unique_records
         present_ids = {str(record.get("claim_id", "")) for record in records}
         for claim_id in sorted(expected_ids - present_ids):
             records.append({
@@ -1162,6 +1212,10 @@ def run_structured_response(client, model: str, prompt: str, schema: dict, name:
                             use_web: bool = False, usage_log: Path | None = None,
                             usage_context: dict | None = None) -> tuple[dict, dict]:
     """Call Responses with strict JSON and retain a reproducibility manifest."""
+    if model.startswith("deepseek/"):
+        return run_openrouter_structured_response(
+            model, prompt, schema, name, use_web, usage_log, usage_context
+        )
     request = {
         "model": model,
         "input": prompt,
@@ -1210,6 +1264,189 @@ def run_structured_response(client, model: str, prompt: str, schema: dict, name:
     }
 
 
+def model_runtime_metadata(model: str) -> dict:
+    """Return cache-sensitive provider settings for a model."""
+    if model.startswith("deepseek/"):
+        return {
+            "provider": "openrouter",
+            "reasoning_effort": "xhigh",
+            "web_search_engine": "exa",
+        }
+    return {}
+
+
+def create_api_client(model: str):
+    """Create the SDK client used by the selected provider."""
+    if model.startswith("deepseek/"):
+        return None
+    from openai import OpenAI
+    return OpenAI()
+
+
+def raw_response_output_text(raw_response: dict) -> str:
+    """Read assistant text from a normalized Responses payload."""
+    return "".join(
+        str(content.get("text", ""))
+        for output in raw_response.get("output", [])
+        if output.get("type") == "message"
+        for content in output.get("content", [])
+        if content.get("type") == "output_text"
+    )
+
+
+def raw_response_consulted_sources(raw_response: dict) -> list[dict]:
+    """Read all search-result and citation URLs from a raw Responses payload."""
+    sources = []
+    for output in raw_response.get("output", []):
+        if output.get("type") in {"web_search_call", "openrouter:web_search"}:
+            for source in (output.get("action") or {}).get("sources", []):
+                if source.get("url"):
+                    sources.append({"url": source["url"], "title": source.get("title", "")})
+        if output.get("type") == "message":
+            for content in output.get("content", []):
+                for annotation in content.get("annotations", []):
+                    citation = annotation.get("url_citation", annotation)
+                    if annotation.get("type") == "url_citation" and citation.get("url"):
+                        sources.append({
+                            "url": citation["url"],
+                            "title": citation.get("title", ""),
+                        })
+    return sources
+
+
+def post_openrouter_response(body: dict) -> dict:
+    """Submit one non-streaming request to OpenRouter's Responses API."""
+    api_key = os.environ.get("OPENROUTER_API_KEY")
+    if not api_key:
+        raise RuntimeError("OPENROUTER_API_KEY is required for OpenRouter models")
+    response = requests.post(
+        "https://openrouter.ai/api/v1/responses",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json=body,
+        timeout=900,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def cache_openrouter_response(usage_log: Path, raw_response: dict) -> Path:
+    """Persist a paid stateless response before downstream parsing or validation."""
+    response_dir = usage_log.parent / "api_responses"
+    response_dir.mkdir(parents=True, exist_ok=True)
+    response_file = response_dir / f"{raw_response['id']}.json"
+    write_json(response_file, raw_response)
+    return response_file
+
+
+def run_openrouter_structured_response(model: str, prompt: str, schema: dict, name: str,
+                                       use_web: bool, usage_log: Path | None,
+                                       usage_context: dict | None) -> tuple[dict, dict]:
+    """Run DeepSeek at maximum effort with recoverable agentic web research."""
+    if usage_log is None:
+        raise ValueError("OpenRouter responses require a usage log for recovery")
+    body = {
+        "model": model,
+        "input": prompt,
+        "reasoning": {"effort": "xhigh"},
+        "text": {
+            "format": {
+                "type": "json_schema",
+                "name": name,
+                "schema": schema,
+                "strict": True,
+            },
+        },
+    }
+    if use_web:
+        body.update({
+            "input": (
+                f"{prompt}\n\nReturn only JSON matching this schema; do not use Markdown fences:\n"
+                f"{json.dumps(schema, separators=(',', ':'))}"
+            ),
+            "tools": [{
+                "type": "openrouter:web_search",
+                "parameters": {
+                    "engine": "exa",
+                    "max_results": 5,
+                    "max_uses": 15,
+                    "max_total_results": 75,
+                    "search_context_size": "high",
+                },
+            }],
+            "max_tool_calls": 15,
+        })
+
+    reserve_api_budget(usage_log, OPENROUTER_REQUEST_RESERVATION_USD)
+    try:
+        raw_response = post_openrouter_response(body)
+        response_file = cache_openrouter_response(usage_log, raw_response)
+        usage = api_usage_record(raw_response, {**(usage_context or {}), "provider": "openrouter"})
+        usage["response_cache"] = str(response_file)
+        append_api_usage(usage_log, usage)
+    finally:
+        release_api_budget(OPENROUTER_REQUEST_RESERVATION_USD)
+    if raw_response.get("status") != "completed":
+        raise RuntimeError(f"Incomplete OpenRouter response: {raw_response.get('status')}")
+    output_text = raw_response_output_text(raw_response)
+    formatter_metadata = None
+    try:
+        payload = json.loads(output_text)
+    except json.JSONDecodeError:
+        formatter_body = {
+            "model": model,
+            "input": (
+                "Convert the model response below to JSON matching the supplied schema. "
+                "Preserve its claims, dates, source URLs, and uncertainty exactly; add no facts.\n\n"
+                f"Schema:\n{json.dumps(schema)}\n\nModel response:\n{output_text}"
+            ),
+            "reasoning": {"effort": "xhigh"},
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": name,
+                    "schema": schema,
+                    "strict": True,
+                },
+            },
+        }
+        reserve_api_budget(usage_log, OPENROUTER_REQUEST_RESERVATION_USD)
+        try:
+            formatter_response = post_openrouter_response(formatter_body)
+            formatter_file = cache_openrouter_response(usage_log, formatter_response)
+            formatter_context = {
+                **(usage_context or {}),
+                "stage": f"{(usage_context or {}).get('stage', 'unknown')}_format",
+                "provider": "openrouter",
+            }
+            formatter_usage = api_usage_record(formatter_response, formatter_context)
+            formatter_usage["response_cache"] = str(formatter_file)
+            append_api_usage(usage_log, formatter_usage)
+        finally:
+            release_api_budget(OPENROUTER_REQUEST_RESERVATION_USD)
+        if formatter_response.get("status") != "completed":
+            raise RuntimeError(
+                f"Incomplete OpenRouter formatter response: {formatter_response.get('status')}"
+            )
+        output_text = raw_response_output_text(formatter_response)
+        payload = json.loads(output_text)
+        raw_response["normalized_output_text"] = output_text
+        write_json(response_file, raw_response)
+        formatter_metadata = {
+            "response_id": formatter_response["id"],
+            "usage": formatter_usage,
+        }
+
+    return payload, {
+        "response_id": raw_response["id"],
+        "requested_model": model,
+        "response_model": raw_response.get("model"),
+        "generated_at": usage["generated_at"],
+        "consulted_sources": raw_response_consulted_sources(raw_response),
+        "usage": usage,
+        "formatter": formatter_metadata,
+    }
+
+
 def response_consulted_sources(response) -> list[dict]:
     """Read web provenance from SDK objects without lossy union serialization."""
     consulted_sources = []
@@ -1236,6 +1473,23 @@ def response_consulted_sources(response) -> list[dict]:
 def retrieve_structured_response(client, usage: dict, requested_model: str,
                                  include_web_sources: bool = True) -> tuple[dict, dict]:
     """Retrieve and decode a previously metered web-grounded response."""
+    if usage.get("provider") == "openrouter" or requested_model.startswith("deepseek/"):
+        response_file = Path(usage["response_cache"])
+        raw_response = read_json(response_file)
+        if raw_response.get("status") != "completed":
+            raise RuntimeError(
+                f"Stored OpenRouter response is not complete: {raw_response.get('status')}"
+            )
+        output_text = raw_response.get("normalized_output_text") or raw_response_output_text(raw_response)
+        return json.loads(output_text), {
+            "response_id": raw_response["id"],
+            "requested_model": requested_model,
+            "response_model": raw_response.get("model"),
+            "generated_at": usage["generated_at"],
+            "consulted_sources": raw_response_consulted_sources(raw_response),
+            "usage": usage,
+            "recovered_from_ledger": True,
+        }
     retrieve_options = {}
     if include_web_sources:
         retrieve_options["include"] = ["web_search_call.action.sources"]
@@ -1377,17 +1631,78 @@ def build_consensus(claims: list[dict], evidence: dict, grader_results: list[dic
 # Pipeline stages
 # -----------------------------------------------------------------------------
 
+def configure_run_paths(run_name: str | None = None) -> None:
+    """Select isolated data and output roots for a named comparison run."""
+    global DATA_ROOT, OUTPUT_ROOT
+    if run_name is None:
+        DATA_ROOT = Path("data")
+        OUTPUT_ROOT = Path("output")
+        return
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", run_name):
+        raise ValueError("run name must use lowercase letters, digits, dots, dashes, or underscores")
+    run_root = Path("runs") / run_name
+    DATA_ROOT = run_root / "data"
+    OUTPUT_ROOT = run_root / "output"
+
+
 def get_data_dir(target_date: str) -> Path:
     """Get the data directory for a given date."""
-    return Path("data") / target_date
+    return DATA_ROOT / target_date
 
 
 def get_output_dir(target_date: str | None = None) -> Path:
     """Get the output directory, optionally for a specific date."""
-    base = Path("output")
     if target_date:
-        return base / target_date
-    return base
+        return OUTPUT_ROOT / target_date
+    return OUTPUT_ROOT
+
+
+def seed_named_run_from_baseline(target_date: str, limit: int | None) -> None:
+    """Copy only immutable source inputs from the baseline into a named run."""
+    baseline_dir = Path("data") / target_date
+    data_dir = get_data_dir(target_date)
+    if data_dir == baseline_dir:
+        return
+    for filename in ("frontpage.json", "search.json"):
+        if not (baseline_dir / filename).exists():
+            raise RuntimeError(f"Baseline input is missing: {baseline_dir / filename}")
+    records = read_json(baseline_dir / "frontpage.json")
+    articles = []
+    for record in records:
+        record = {**record, "topic": record.get("topic") or infer_story_topic(record.get("title", ""))}
+        articles.append(Article(**record))
+    selected = stratified_articles(articles, limit) if limit is not None else articles
+    data_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(baseline_dir / "frontpage.json", data_dir / "frontpage.json")
+    shutil.copy2(baseline_dir / "search.json", data_dir / "search.json")
+
+    source_files = ("meta.json", "article.txt", "article_error.txt", "comments.json")
+    input_hashes = {}
+    for article in selected:
+        source_dir = baseline_dir / article.item_id
+        destination_dir = data_dir / article.item_id
+        if not (source_dir / "meta.json").exists() or not (source_dir / "comments.json").exists():
+            raise RuntimeError(f"Baseline story input is incomplete: {source_dir}")
+        destination_dir.mkdir(exist_ok=True)
+        story_hashes = {}
+        for filename in source_files:
+            source_file = source_dir / filename
+            if not source_file.exists():
+                continue
+            destination_file = destination_dir / filename
+            shutil.copy2(source_file, destination_file)
+            story_hashes[filename] = hashlib.sha256(source_file.read_bytes()).hexdigest()
+        input_hashes[article.item_id] = story_hashes
+
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "baseline": str(baseline_dir),
+        "story_ids": [article.item_id for article in selected],
+        "input_hashes": input_hashes,
+        "seeded_at": datetime.now(timezone.utc).isoformat(),
+    }
+    write_json(data_dir / "comparison_input_manifest.json", manifest)
+    print(f"Seeded {len(selected)} identical baseline story inputs into {data_dir}")
 
 
 def read_json(path: Path):
@@ -1625,10 +1940,8 @@ def stage_prompt(target_date: str, max_workers: int = 40):
 def stage_extract(target_date: str, model: str = "gpt-5.6-luna", max_workers: int = 40):
     """Stage 3: Extract atomic forecasts without access to hindsight evidence."""
     from dotenv import load_dotenv
-    from openai import OpenAI
-
     load_dotenv()
-    client = OpenAI()
+    client = create_api_client(model)
     data_dir = get_data_dir(target_date)
     usage_log = data_dir / "api_usage.jsonl"
     prior_responses = latest_api_usage_records(usage_log, "extract", model)
@@ -1646,6 +1959,7 @@ def stage_extract(target_date: str, model: str = "gpt-5.6-luna", max_workers: in
             "requested_model": model,
             "prompt_version": EXTRACTION_PROMPT_VERSION,
             "input_sha256": text_digest(prompt),
+            **model_runtime_metadata(model),
         }
         if cache_matches(extraction_file, expected_metadata):
             continue
@@ -1733,10 +2047,8 @@ def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: i
                    as_of: date | None = None):
     """Stage 4: Build a cited outcome dossier with mandatory web search."""
     from dotenv import load_dotenv
-    from openai import OpenAI
-
     load_dotenv()
-    client = OpenAI()
+    client = create_api_client(model)
     data_dir = get_data_dir(target_date)
     usage_log = data_dir / "api_usage.jsonl"
     prior_responses = latest_api_usage_records(usage_log, "research", model)
@@ -1753,6 +2065,7 @@ def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: i
             "prompt_version": EVIDENCE_PROMPT_VERSION,
             "evaluation_as_of": evaluation_date.isoformat(),
             "input_sha256": text_digest(prompt),
+            **model_runtime_metadata(model),
         }
         evidence_file = article_dir / "evidence.json"
         if cache_matches(evidence_file, expected_metadata):
@@ -1869,12 +2182,10 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
                 as_of: date | None = None):
     """Stage 5: Run independent judges and adjudicate only disagreements."""
     from dotenv import load_dotenv
-    from openai import OpenAI
-
     if graders < 2:
         raise ValueError("At least two independent graders are required")
     load_dotenv()
-    client = OpenAI()
+    client = create_api_client(model)
     data_dir = get_data_dir(target_date)
     usage_log = data_dir / "api_usage.jsonl"
     prior_judge_usage = load_api_usage_records(usage_log)
@@ -1912,6 +2223,7 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
             "prompt_version": JUDGMENT_PROMPT_VERSION,
             "evaluation_as_of": evaluation_date.isoformat(),
             "input_sha256": text_digest(prompt),
+            **model_runtime_metadata(model),
         }
         judgments_file = article_dir / "judgments.json"
         if cache_matches(judgments_file, expected_metadata):
@@ -3056,9 +3368,26 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
         for source in claim.get("sources", [])
         if source.get("url")
     }
-    story_count = sum(
-        article_dir.is_dir() and (article_dir / "meta.json").exists()
+    article_dirs = [
+        article_dir
         for article_dir in data_dir.iterdir()
+        if article_dir.is_dir() and (article_dir / "meta.json").exists()
+    ]
+    story_count = len(article_dirs)
+    readable_articles = sum(
+        (article_dir / "article.txt").exists()
+        and bool((article_dir / "article.txt").read_text(encoding="utf-8").strip())
+        for article_dir in article_dirs
+    )
+    unreadable_articles = story_count - readable_articles
+    comment_only_stories = sum(
+        not (
+            (article_dir / "article.txt").exists()
+            and (article_dir / "article.txt").read_text(encoding="utf-8").strip()
+        )
+        and (article_dir / "comments.json").exists()
+        and bool(read_json(article_dir / "comments.json"))
+        for article_dir in article_dirs
     )
     user_stats = compute_user_stats(claims)
     eligible_users = [user for user in user_stats if user["eligible"]]
@@ -3082,6 +3411,10 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
         f"Coverage: {story_count} stories, {len(claims)} forecasts, "
         f"{len(resolved_claims)} resolved ({resolution_rate:.1%}), {len(insights)} "
         f"insight{'s' if len(insights) != 1 else ''}"
+    )
+    print(
+        f"Source access: {readable_articles} readable article bodies, "
+        f"{unreadable_articles} unavailable ({comment_only_stories} evaluated from HN comments)"
     )
     print(
         f"Evidence: {len(sufficient_claims)} sufficient dossiers, {len(source_urls)} unique citations, "
@@ -3113,14 +3446,167 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
     if usage.get("unmetered"):
         print(f"Warning: {usage['unmetered']['responses']} historical responses were unmetered.")
     print(f"Reports: {get_output_dir(target_date) / 'index.html'} and output/hall-of-fame.html")
-    return {
+    result = {
         "elapsed_seconds": elapsed_seconds,
         "stories": story_count,
+        "readable_articles": readable_articles,
+        "unreadable_articles": unreadable_articles,
+        "comment_only_stories": comment_only_stories,
         "forecasts": len(claims),
         "resolved": len(resolved_claims),
         "eligible_forecasters": len(eligible_users),
         "usage": usage,
     }
+    write_json(data_dir / "run_report.json", result)
+    return result
+
+
+def comparison_snapshot(data_dir: Path) -> dict:
+    """Collect model-quality and operational metrics from a completed run."""
+    aggregate = read_json(data_dir / "all_claims.json")
+    claims = aggregate.get("claims", [])
+    insights = aggregate.get("insights", [])
+    article_dirs = [
+        path for path in data_dir.iterdir()
+        if path.is_dir() and (path / "meta.json").exists()
+    ]
+    extracted_claims = []
+    extraction_warning_count = 0
+    evidence_warning_count = 0
+    for article_dir in article_dirs:
+        extraction_file = article_dir / "extraction.json"
+        if extraction_file.exists():
+            extraction = read_json(extraction_file)
+            extracted_claims.extend(extraction.get("claims", []))
+            extraction_warning_count += len(extraction.get("warnings", []))
+        evidence_file = article_dir / "evidence.json"
+        if evidence_file.exists():
+            evidence_warning_count += len(read_json(evidence_file).get("warnings", []))
+    resolved = [claim for claim in claims if claim.get("score") is not None]
+    sufficient = [claim for claim in claims if claim.get("research_status") == "sufficient"]
+    adjudicated = [claim for claim in claims if claim.get("decision_source") == "adjudication"]
+    citations = [
+        source.get("url")
+        for claim in claims
+        for source in claim.get("sources", [])
+        if source.get("url")
+    ]
+    stats = compute_user_stats(claims)
+    usage = summarize_api_usage(data_dir / "api_usage.jsonl")
+    run_report_file = data_dir / "run_report.json"
+    run_report = read_json(run_report_file) if run_report_file.exists() else {}
+    return {
+        "stories": len(article_dirs),
+        "claims": len(claims),
+        "claim_ids": {claim["claim_id"] for claim in claims},
+        "insights": len(insights),
+        "resolved": len(resolved),
+        "sufficient": len(sufficient),
+        "citations": len(citations),
+        "unique_citations": len(set(citations)),
+        "adjudicated": len(adjudicated),
+        "extraction_warnings": extraction_warning_count,
+        "evidence_warnings": evidence_warning_count,
+        "claims_by_id": {claim["claim_id"]: claim for claim in claims},
+        "leaderboard": stats,
+        "cost_usd": usage["totals"]["estimated_cost_usd"],
+        "web_searches": usage["totals"]["web_search_calls"],
+        "api_responses": usage["totals"]["responses"],
+        "elapsed_seconds": run_report.get("elapsed_seconds"),
+    }
+
+
+def stage_compare(target_date: str) -> dict:
+    """Compare a named run with the baseline without treating agreement as truth."""
+    baseline_dir = Path("data") / target_date
+    candidate_dir = get_data_dir(target_date)
+    if candidate_dir == baseline_dir:
+        raise ValueError("Comparison requires a named run")
+    baseline = comparison_snapshot(baseline_dir)
+    candidate = comparison_snapshot(candidate_dir)
+    manifest_file = candidate_dir / "comparison_input_manifest.json"
+    manifest = read_json(manifest_file)
+    input_mismatches = []
+    for article_id, expected_hashes in manifest["input_hashes"].items():
+        for filename, expected_hash in expected_hashes.items():
+            candidate_file = candidate_dir / article_id / filename
+            actual_hash = hashlib.sha256(candidate_file.read_bytes()).hexdigest()
+            if actual_hash != expected_hash:
+                input_mismatches.append(f"{article_id}/{filename}")
+
+    shared_ids = baseline["claim_ids"] & candidate["claim_ids"]
+    union_ids = baseline["claim_ids"] | candidate["claim_ids"]
+    shared_resolved = []
+    shared_sufficient = []
+    for claim_id in shared_ids:
+        baseline_claim = baseline["claims_by_id"][claim_id]
+        candidate_claim = candidate["claims_by_id"][claim_id]
+        if baseline_claim.get("research_status") == "sufficient" or candidate_claim.get("research_status") == "sufficient":
+            shared_sufficient.append(
+                baseline_claim.get("research_status") == candidate_claim.get("research_status")
+            )
+        if baseline_claim.get("score") is not None and candidate_claim.get("score") is not None:
+            shared_resolved.append((baseline_claim, candidate_claim))
+
+    baseline_eligible = [item for item in baseline["leaderboard"] if item["eligible"]]
+    candidate_eligible = [item for item in candidate["leaderboard"] if item["eligible"]]
+    baseline_top = [item["username"] for item in baseline_eligible[:10]]
+    candidate_top = [item["username"] for item in candidate_eligible[:10]]
+    outcome_agreement = sum(
+        left["outcome"] == right["outcome"] for left, right in shared_resolved
+    ) / len(shared_resolved) if shared_resolved else None
+    mean_score_delta = sum(
+        abs(left["score"] - right["score"]) for left, right in shared_resolved
+    ) / len(shared_resolved) if shared_resolved else None
+
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "baseline": str(baseline_dir),
+        "candidate": str(candidate_dir),
+        "methodology_note": (
+            "Agreement measures stability, not truth. Evidence sufficiency and citation counts "
+            "measure validated coverage, not factual correctness."
+        ),
+        "inputs": {
+            "identical": not input_mismatches,
+            "stories": len(manifest["story_ids"]),
+            "mismatches": input_mismatches,
+        },
+        "baseline_metrics": {key: value for key, value in baseline.items()
+                             if key not in {"claim_ids", "claims_by_id", "leaderboard"}},
+        "candidate_metrics": {key: value for key, value in candidate.items()
+                              if key not in {"claim_ids", "claims_by_id", "leaderboard"}},
+        "paired_metrics": {
+            "shared_claims": len(shared_ids),
+            "claim_jaccard": len(shared_ids) / len(union_ids) if union_ids else 1.0,
+            "shared_resolved_claims": len(shared_resolved),
+            "outcome_agreement": outcome_agreement,
+            "mean_absolute_score_delta": mean_score_delta,
+            "evidence_status_agreement": (
+                sum(shared_sufficient) / len(shared_sufficient) if shared_sufficient else None
+            ),
+            "top_10_leader_overlap": len(set(baseline_top) & set(candidate_top)),
+            "baseline_top_10": baseline_top,
+            "candidate_top_10": candidate_top,
+        },
+    }
+    output_file = get_output_dir() / "comparison.json"
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    write_json(output_file, report)
+    print("\n=== Baseline comparison ===")
+    print(f"Identical source inputs: {report['inputs']['identical']}")
+    print(
+        f"Forecasts: baseline={baseline['claims']}, candidate={candidate['claims']}, "
+        f"shared={len(shared_ids)} ({report['paired_metrics']['claim_jaccard']:.1%} Jaccard)"
+    )
+    if outcome_agreement is not None:
+        print(f"Shared resolved outcome agreement: {outcome_agreement:.1%}")
+    print(
+        f"Evidence sufficient: baseline={baseline['sufficient']}, "
+        f"candidate={candidate['sufficient']}"
+    )
+    print(f"Comparison report: {output_file}")
+    return report
 
 def main():
     import argparse
@@ -3130,7 +3616,7 @@ def main():
         "stage",
         choices=[
             "fetch", "prompt", "extract", "research", "judge", "analyze",
-            "parse", "render", "render-index", "cost", "all", "clean",
+            "parse", "render", "render-index", "cost", "compare", "all", "clean",
         ],
         help="Pipeline stage to run (analyze runs extract, research, and judge)",
     )
@@ -3138,6 +3624,14 @@ def main():
                         help="Inclusive AI story search end date from 2015-02-14 through 2020-02-14")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of articles (for testing)")
     parser.add_argument("--model", default="gpt-5.6-luna", help="OpenAI model for analysis")
+    parser.add_argument(
+        "--run-name",
+        help="Store data and reports under runs/<name> instead of the baseline roots",
+    )
+    parser.add_argument(
+        "--max-cost", type=float,
+        help="Stop admitting API requests when actual plus reserved USD reaches this limit",
+    )
     parser.add_argument(
         "--analysis-workers", type=int, default=40,
         help="Number of parallel workers for analysis (default: 40)",
@@ -3156,6 +3650,15 @@ def main():
     parser.add_argument("--article", help="For clean: only clean specific article by item_id")
 
     args = parser.parse_args()
+
+    global MAX_API_COST_USD, RESERVED_API_COST_USD
+    MAX_API_COST_USD = args.max_cost
+    RESERVED_API_COST_USD = 0.0
+
+    try:
+        configure_run_paths(args.run_name)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     target_date = args.date
     try:
@@ -3178,6 +3681,11 @@ def main():
         parser.error("--fetch-workers must be at least 1")
     if args.graders < 2:
         parser.error("--graders must be at least 2")
+    if args.max_cost is not None and args.max_cost <= 0:
+        parser.error("--max-cost must be greater than zero")
+
+    if args.run_name and args.stage in {"all", "fetch"}:
+        seed_named_run_from_baseline(target_date, args.limit)
 
     print(f"Target date: {target_date}\n")
 
@@ -3187,6 +3695,8 @@ def main():
         stage_cost(target_date)
     elif args.stage == "render-index":
         stage_render_index()
+    elif args.stage == "compare":
+        stage_compare(target_date)
     elif args.stage == "fetch":
         stage_fetch(target_date, args.limit, args.fetch_workers)
     elif args.stage == "prompt":
@@ -3220,6 +3730,8 @@ def main():
         stage_parse(target_date)
         stage_render(target_date)
         stage_run_report(target_date, time.perf_counter() - started_at)
+        if args.run_name:
+            stage_compare(target_date)
 
 
 if __name__ == "__main__":
