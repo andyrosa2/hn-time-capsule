@@ -71,6 +71,20 @@ Prompt generation uses the analysis worker limit, and each story's independent g
 After an `all` run, the terminal prints a consolidated report with wall-clock time, estimated cost, API and web-search usage, story and forecast coverage, resolution and evidence metrics, adjudications, and the qualified leaderboard. When nobody qualifies, it shows the leading provisional records instead.
 Long-running stages also stream detailed progress: every serial HN discovery request and response, every story fetch, and every analysis job start and completion. Paid-stage completion lines include cumulative API responses, web searches, estimated cost, and elapsed time. Run Python unbuffered (`python -u`) when output is being redirected or captured.
 
+## Measured model cost and speed
+
+These are observed results from the local 300-story corpus on August 2, 2026. Luna and DeepSeek used 40 analysis workers; MiMo retries used 10. Elapsed values are spans between the first and last metered API records, including pauses and resumptions, rather than pure active processing time.
+
+| Run | Completed workload | API responses | Web searches | Cost | Metered span | Throughput | Cost per completed story |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gpt-5.6-luna` (medium reasoning) | 300 extraction + research + judgment pipelines | 1,239 | 2,097 | $30 | 31 min | 570 end-to-end stories/hour | $0.10 |
+| `deepseek/deepseek-v4-pro` (xhigh reasoning) | 114 extractions; research and judgment not run | 149 | 0 | $7.0 | 74 min | 93 extracted stories/hour | $0.061 |
+| `xiaomi/mimo-v2.5` (provider-default reasoning) | 120 completed story evaluations; 264 claims, 109 resolved | 571 | 480 | $8.3 | 5.7 hr | 21 completed stories/hour | $0.069 |
+
+The rows are not an end-to-end quality or price comparison. The Luna run completed web research and grading, while the stopped DeepSeek xhigh run only performed extraction. Luna spent $3.059148 on extraction, $26.440194 on research, and $0.924389 on judging. DeepSeek xhigh spent $6.951329 on extraction and $0.017122 repairing malformed structured output. The DeepSeek run also slowed as the cost limiter reduced effective concurrency near its cap.
+
+The MiMo row is a valid result for its 120 completed stories, but it is not a full-corpus comparison against Luna. The configured OpenRouter key hit its budget limit during the first research pass, which surfaced as widespread `403 Forbidden` responses; incomplete and malformed responses also occurred earlier. After the key limit was reset, the missing judgments were completed and the reports were rematerialized, yielding 109 resolved claims. The remaining 180 stories are incomplete, so selection effects from provider and budget failures may bias model-quality comparisons. This should not be attributed to MiMo quality or general OpenRouter availability. MiMo spent $5.0 on extraction and repair, $3.1 on research and repair, and $0.11 on judging. Its smoke test completed one story end to end in 3m17s for $0.093.
+
 ## Data Directory Structure
 
 ```

@@ -132,6 +132,13 @@ OUTCOME_SCORES = {
     "true": 1.0,
 }
 
+OPENROUTER_MODEL_PREFIXES = ("deepseek/", "xiaomi/")
+
+
+def is_openrouter_model(model: str) -> bool:
+    """Return whether a model is served through the OpenRouter adapter."""
+    return model.startswith(OPENROUTER_MODEL_PREFIXES)
+
 
 def normalize_text(value: str) -> str:
     """Normalize whitespace for deterministic IDs and exact-quote checks."""
@@ -1212,7 +1219,7 @@ def run_structured_response(client, model: str, prompt: str, schema: dict, name:
                             use_web: bool = False, usage_log: Path | None = None,
                             usage_context: dict | None = None) -> tuple[dict, dict]:
     """Call Responses with strict JSON and retain a reproducibility manifest."""
-    if model.startswith("deepseek/"):
+    if is_openrouter_model(model):
         return run_openrouter_structured_response(
             model, prompt, schema, name, use_web, usage_log, usage_context
         )
@@ -1266,10 +1273,9 @@ def run_structured_response(client, model: str, prompt: str, schema: dict, name:
 
 def model_runtime_metadata(model: str) -> dict:
     """Return cache-sensitive provider settings for a model."""
-    if model.startswith("deepseek/"):
+    if is_openrouter_model(model):
         return {
             "provider": "openrouter",
-            "reasoning_effort": "xhigh",
             "web_search_engine": "exa",
         }
     return {}
@@ -1277,7 +1283,7 @@ def model_runtime_metadata(model: str) -> dict:
 
 def create_api_client(model: str):
     """Create the SDK client used by the selected provider."""
-    if model.startswith("deepseek/"):
+    if is_openrouter_model(model):
         return None
     from openai import OpenAI
     return OpenAI()
@@ -1326,7 +1332,15 @@ def post_openrouter_response(body: dict) -> dict:
         timeout=900,
     )
     response.raise_for_status()
-    return response.json()
+    try:
+        return response.json()
+    except requests.exceptions.JSONDecodeError as exc:
+        prefix = response.text[:200].replace("\r", " ").replace("\n", " ")
+        suffix = response.text[-200:].replace("\r", " ").replace("\n", " ")
+        raise RuntimeError(
+            f"OpenRouter returned malformed JSON ({len(response.content)} bytes); "
+            f"prefix={prefix!r}; suffix={suffix!r}"
+        ) from exc
 
 
 def cache_openrouter_response(usage_log: Path, raw_response: dict) -> Path:
@@ -1341,13 +1355,13 @@ def cache_openrouter_response(usage_log: Path, raw_response: dict) -> Path:
 def run_openrouter_structured_response(model: str, prompt: str, schema: dict, name: str,
                                        use_web: bool, usage_log: Path | None,
                                        usage_context: dict | None) -> tuple[dict, dict]:
-    """Run DeepSeek at maximum effort with recoverable agentic web research."""
+    """Run an OpenRouter model with recoverable agentic web research."""
     if usage_log is None:
         raise ValueError("OpenRouter responses require a usage log for recovery")
     body = {
         "model": model,
         "input": prompt,
-        "reasoning": {"effort": "xhigh"},
+        "stream": False,
         "text": {
             "format": {
                 "type": "json_schema",
@@ -1394,12 +1408,12 @@ def run_openrouter_structured_response(model: str, prompt: str, schema: dict, na
     except json.JSONDecodeError:
         formatter_body = {
             "model": model,
+            "stream": False,
             "input": (
                 "Convert the model response below to JSON matching the supplied schema. "
                 "Preserve its claims, dates, source URLs, and uncertainty exactly; add no facts.\n\n"
                 f"Schema:\n{json.dumps(schema)}\n\nModel response:\n{output_text}"
             ),
-            "reasoning": {"effort": "xhigh"},
             "text": {
                 "format": {
                     "type": "json_schema",
@@ -1473,7 +1487,7 @@ def response_consulted_sources(response) -> list[dict]:
 def retrieve_structured_response(client, usage: dict, requested_model: str,
                                  include_web_sources: bool = True) -> tuple[dict, dict]:
     """Retrieve and decode a previously metered web-grounded response."""
-    if usage.get("provider") == "openrouter" or requested_model.startswith("deepseek/"):
+    if usage.get("provider") == "openrouter" or is_openrouter_model(requested_model):
         response_file = Path(usage["response_cache"])
         raw_response = read_json(response_file)
         if raw_response.get("status") != "completed":
@@ -1764,8 +1778,8 @@ def update_run_manifest(data_dir: Path, **updates) -> None:
 
 
 def run_article_jobs(jobs: list[tuple], worker, max_workers: int, label: str,
-                     usage_log: Path | None = None) -> None:
-    """Run independent article jobs and fail the stage if any article fails."""
+                     usage_log: Path | None = None, allow_partial: bool = False) -> None:
+    """Run independent article jobs, optionally retaining successful partial results."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     failures = []
@@ -1810,8 +1824,14 @@ def run_article_jobs(jobs: list[tuple], worker, max_workers: int, label: str,
                     f"elapsed={format_duration(time.perf_counter() - started_at)}",
                     flush=True,
                 )
-    if failures:
+    if failures and not allow_partial:
         raise RuntimeError(f"{label} failed for {len(failures)} article(s): {failures}")
+    if failures:
+        print(
+            f"{label} retained partial results: {len(jobs) - len(failures)} succeeded, "
+            f"{len(failures)} failed and can be retried on resume.",
+            flush=True,
+        )
 
 
 def stage_fetch(target_date: str, limit: int | None = None, search_workers: int = 40):
@@ -2034,7 +2054,9 @@ def stage_extract(target_date: str, model: str = "gpt-5.6-luna", max_workers: in
         write_json(article_dir / "extraction.json", extraction)
         return f"{len(extraction['claims'])} forecasts, {len(extraction['insights'])} insights"
 
-    run_article_jobs(jobs, extract_one, max_workers, "Extraction", usage_log)
+    run_article_jobs(
+        jobs, extract_one, max_workers, "Extraction", usage_log, allow_partial=True
+    )
     update_run_manifest(
         data_dir,
         extraction_model=model,
@@ -2137,7 +2159,9 @@ def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: i
         source_count = sum(len(item["sources"]) for item in evidence["claims"])
         return f"{source_count} cited sources"
 
-    run_article_jobs(jobs, research_one, max_workers, "Research", usage_log)
+    run_article_jobs(
+        jobs, research_one, max_workers, "Research", usage_log, allow_partial=True
+    )
     update_run_manifest(
         data_dir,
         research_model=model,
@@ -2369,7 +2393,9 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
         write_json(article_dir / "judgments.json", result)
         return f"{len(consensus)} claims, {len(disputed_ids)} adjudicated"
 
-    run_article_jobs(jobs, judge_one, max_workers, "Judging", usage_log)
+    run_article_jobs(
+        jobs, judge_one, max_workers, "Judging", usage_log, allow_partial=True
+    )
     update_run_manifest(
         data_dir,
         grader_models=grader_models,

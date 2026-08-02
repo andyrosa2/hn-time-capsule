@@ -234,6 +234,35 @@ class ExtractionTests(unittest.TestCase):
 
 
 class EvidenceAndJudgmentTests(unittest.TestCase):
+    def test_article_jobs_can_retain_partial_results(self):
+        jobs = [
+            (Path("one"), sample_article("one")),
+            (Path("two"), sample_article("two")),
+        ]
+
+        def worker(job):
+            if job[1].item_id == "two":
+                raise ValueError("provider failure")
+            return "complete"
+
+        output = io.StringIO()
+        with redirect_stdout(output):
+            pipeline.run_article_jobs(
+                jobs, worker, 1, "Extraction", allow_partial=True
+            )
+
+        self.assertIn("1 succeeded, 1 failed", output.getvalue())
+
+    def test_mimo_uses_openrouter_adapter(self):
+        model = "xiaomi/mimo-v2.5"
+
+        self.assertTrue(pipeline.is_openrouter_model(model))
+        self.assertIsNone(pipeline.create_api_client(model))
+        self.assertEqual(
+            pipeline.model_runtime_metadata(model),
+            {"provider": "openrouter", "web_search_engine": "exa"},
+        )
+
     def test_evidence_recovery_fills_omitted_claim_as_insufficient(self):
         claims = [validated_claim(), {**validated_claim(), "claim_id": "comment-2:missing"}]
         payload = evidence_payload(claims[0]["claim_id"])
@@ -366,7 +395,7 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
             usage_log = Path(temporary_dir) / "api_usage.jsonl"
             with patch.object(
                 pipeline, "post_openrouter_response", side_effect=[malformed, formatted]
-            ):
+            ) as post_response:
                 payload, metadata = pipeline.run_openrouter_structured_response(
                     "deepseek/deepseek-v4-pro", "extract", schema, "sample",
                     False, usage_log, {"stage": "extract", "article_id": "story-1"},
@@ -379,6 +408,8 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
         self.assertEqual(records[1]["stage"], "extract_format")
         self.assertEqual(metadata["formatter"]["response_id"], "generation-formatted")
         self.assertEqual(cached["normalized_output_text"], '{"value":7}')
+        self.assertFalse(post_response.call_args_list[0].args[0]["stream"])
+        self.assertFalse(post_response.call_args_list[1].args[0]["stream"])
 
     def test_openrouter_ledgers_and_rejects_incomplete_response(self):
         incomplete = {
