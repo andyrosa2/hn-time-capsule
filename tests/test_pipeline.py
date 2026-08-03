@@ -296,6 +296,57 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
         self.assertTrue(any("Filled omitted evidence claim" in warning
                             for warning in result["warnings"]))
 
+    def test_closed_book_evidence_can_be_sufficient_without_sources(self):
+        claim = validated_claim()
+        payload = evidence_payload(claim["claim_id"])
+        payload["claims"][0]["sources"] = []
+
+        result = pipeline.validate_evidence(
+            payload, [claim], date(2026, 1, 1), [], require_sources=False
+        )
+
+        self.assertEqual(result["claims"][0]["research_status"], "sufficient")
+        self.assertEqual(result["claims"][0]["sources"], [])
+
+    def test_structured_response_supports_no_reasoning_without_tools(self):
+        class FakeResponse:
+            status = "completed"
+            id = "response-closed-book"
+            model = "gpt-5.6-sol"
+            output = []
+            output_text = '{"claims":[]}'
+
+            def model_dump(self, warnings=False):
+                return {
+                    "id": self.id,
+                    "status": self.status,
+                    "model": self.model,
+                    "service_tier": "default",
+                    "usage": {},
+                    "output": [],
+                }
+
+        class FakeResponses:
+            def __init__(self):
+                self.request = None
+
+            def create(self, **request):
+                self.request = request
+                return FakeResponse()
+
+        class FakeClient:
+            def __init__(self):
+                self.responses = FakeResponses()
+
+        client = FakeClient()
+        pipeline.run_structured_response(
+            client, "gpt-5.6-sol", "closed book", pipeline.EVIDENCE_SCHEMA,
+            "forecast_evidence", reasoning_effort="none",
+        )
+
+        self.assertEqual(client.responses.request["reasoning"], {"effort": "none"})
+        self.assertNotIn("tools", client.responses.request)
+
     def test_api_usage_cost_includes_cache_writes_and_web_searches(self):
         record = pipeline.api_usage_record({
             "id": "response-1",
@@ -320,6 +371,27 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
         self.assertEqual(record["uncached_input_tokens"], 700)
         self.assertEqual(record["web_search_calls"], 2)
         self.assertAlmostEqual(record["estimated_cost_usd"], 0.020552)
+
+    def test_api_budget_is_a_soft_recorded_spend_limit(self):
+        record = {
+            "stage": "research",
+            "input_tokens": 0,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 0,
+            "reasoning_tokens": 0,
+            "web_search_calls": 0,
+            "estimated_cost_usd": 0.6,
+        }
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            ledger = Path(temporary_directory) / "api_usage.jsonl"
+            with patch("pipeline.STOP_AFTER_COST_USD", 1.0):
+                pipeline.enforce_api_budget(ledger)
+                pipeline.append_api_usage(ledger, record)
+                pipeline.enforce_api_budget(ledger)
+                pipeline.append_api_usage(ledger, record)
+                with self.assertRaisesRegex(RuntimeError, "recorded=\$1.200000"):
+                    pipeline.enforce_api_budget(ledger)
 
     def test_openrouter_usage_uses_reported_cost_and_server_search_count(self):
         record = pipeline.api_usage_record({
@@ -667,6 +739,24 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
         self.assertEqual(result["judgments"][0]["outcome"], "unresolved")
         self.assertEqual(result["judgments"][0]["confidence"], 1.0)
 
+    def test_unresearched_claim_is_preserved_and_deterministically_unscored(self):
+        claim = validated_claim()
+        evidence = pipeline.complete_research_scope(
+            [claim], {"claims": []}, pipeline.RESEARCH_SCOPE_LEADERBOARD
+        )
+
+        completed = pipeline.complete_grader_judgments(
+            {"judgments": []}, [claim], evidence
+        )
+        consensus = pipeline.build_consensus(
+            [claim], evidence, [completed, completed]
+        )
+
+        self.assertEqual(evidence["claims"][0]["research_status"], "not_researched")
+        self.assertEqual(completed["judgments"][0]["outcome"], "unresolved")
+        self.assertIsNone(consensus[0]["score"])
+        self.assertEqual(consensus[0]["research_status"], "not_researched")
+
     def test_already_decided_claim_is_deterministically_excluded(self):
         claim = validated_claim()
         payload = evidence_payload(claim["claim_id"])
@@ -782,6 +872,201 @@ class EvidenceAndJudgmentTests(unittest.TestCase):
 
 
 class RankingAndLifecycleTests(unittest.TestCase):
+    def test_leaderboard_research_selection_uses_potential_forecast_units(self):
+        extractions = []
+
+        def add_article(article_id, records):
+            extractions.append({
+                "article_id": article_id,
+                "claims": [
+                    {
+                        "claim_id": f"{article_id}:{index}",
+                        "author": author,
+                        "category": category,
+                    }
+                    for index, (author, category) in enumerate(records, start=1)
+                ],
+            })
+
+        add_article("a1", [
+            ("qualifier", "capabilities"),
+            ("qualifier", "capabilities"),
+            ("qualifier", "adoption"),
+            ("two-stories", "capabilities"),
+            ("two-stories", "adoption"),
+            ("two-stories", "labor"),
+        ])
+        add_article("a2", [
+            ("qualifier", "labor"),
+            ("qualifier", "economics"),
+            ("two-stories", "safety"),
+            ("two-stories", "governance"),
+        ])
+        add_article("a3", [
+            ("qualifier", "safety"),
+            ("four-units", "capabilities"),
+            ("[deleted]", "capabilities"),
+        ])
+        add_article("a4", [
+            ("four-units", "adoption"),
+            ("[deleted]", "adoption"),
+        ])
+        add_article("a5", [
+            ("four-units", "labor"),
+            ("four-units", "safety"),
+            ("[deleted]", "labor"),
+            ("[deleted]", "safety"),
+            ("[deleted]", "governance"),
+        ])
+
+        result = pipeline.leaderboard_research_selection(extractions)
+
+        self.assertEqual(result["selected_authors"], {"qualifier"})
+        self.assertEqual(len(result["selected_claim_ids"]), 6)
+        self.assertEqual(result["selected_article_ids"], {"a1", "a2", "a3"})
+        self.assertEqual(result["total_authors"], 3)
+
+    def test_leaderboard_research_scope_calls_model_only_for_selected_articles(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            data_dir = root / "data" / "2020-02-14"
+
+            def add_article(article_id, records):
+                article = sample_article(article_id)
+                article_dir = data_dir / article_id
+                article_dir.mkdir(parents=True)
+                pipeline.write_json(article_dir / "meta.json", pipeline.asdict(article))
+                pipeline.write_json(article_dir / "extraction.json", {
+                    "schema_version": pipeline.SCHEMA_VERSION,
+                    "article_id": article_id,
+                    "summary": "Summary",
+                    "interestingness": 5,
+                    "claims": [
+                        {
+                            "claim_id": f"{article_id}:{index}",
+                            "comment_id": f"comment-{article_id}-{index}",
+                            "author": author,
+                            "comment_created_at": "2018-01-01T00:00:00Z",
+                            "quote": f"Forecast {index}",
+                            "claim": f"Normalized forecast {index}",
+                            "category": category,
+                            "horizon": "2025",
+                        }
+                        for index, (author, category) in enumerate(records, start=1)
+                    ],
+                    "insights": [],
+                })
+
+            add_article("a1", [
+                ("qualifier", "capabilities"),
+                ("qualifier", "adoption"),
+                ("outsider", "capabilities"),
+            ])
+            add_article("a2", [
+                ("qualifier", "labor"),
+                ("qualifier", "economics"),
+            ])
+            add_article("a3", [("qualifier", "safety")])
+            add_article("a4", [("outsider", "adoption")])
+
+            def validate_selected(
+                _payload, claims, _as_of, _sources, fill_missing=False,
+                require_sources=True,
+            ):
+                return {"claims": [{
+                    "claim_id": claim["claim_id"],
+                    "research_status": "insufficient",
+                    "outcome_summary": "No sufficient evidence.",
+                    "decidable_at": None,
+                    "resolution_date": None,
+                    "sources": [],
+                } for claim in claims]}
+
+            api_metadata = {
+                "response_id": "response-1",
+                "requested_model": "gpt-5.6-luna",
+                "response_model": "gpt-5.6-luna",
+                "generated_at": "2026-01-01T00:00:00+00:00",
+                "consulted_sources": [],
+            }
+            with working_directory(root), patch(
+                "pipeline.create_api_client", return_value=object()
+            ), patch(
+                "pipeline.run_structured_response", return_value=({}, api_metadata)
+            ) as run_response, patch(
+                "pipeline.validate_evidence", side_effect=validate_selected
+            ):
+                pipeline.stage_research(
+                    "2020-02-14", as_of=date(2026, 1, 1), leaderboard_only=True
+                )
+
+            self.assertEqual(run_response.call_count, 3)
+            mixed_evidence = pipeline.read_json(data_dir / "a1" / "evidence.json")
+            self.assertEqual(
+                [item["research_status"] for item in mixed_evidence["claims"]],
+                ["insufficient", "insufficient", "not_researched"],
+            )
+            skipped_evidence = pipeline.read_json(data_dir / "a4" / "evidence.json")
+            self.assertEqual(
+                skipped_evidence["claims"][0]["research_status"], "not_researched"
+            )
+            manifest = pipeline.read_json(data_dir / "run.json")
+            self.assertEqual(manifest["research_scope"], pipeline.RESEARCH_SCOPE_LEADERBOARD)
+            self.assertEqual(manifest["research_selected_claims"], 5)
+            self.assertEqual(manifest["research_selected_articles"], 3)
+
+    def test_no_search_uses_sol_without_reasoning_or_web_sources(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            data_dir = root / "data" / "2020-02-14"
+            article_dir = data_dir / "story-1"
+            article_dir.mkdir(parents=True)
+            article = sample_article()
+            claim = validated_claim()
+            pipeline.write_json(article_dir / "meta.json", pipeline.asdict(article))
+            pipeline.write_json(article_dir / "extraction.json", {
+                "schema_version": pipeline.SCHEMA_VERSION,
+                "article_id": article.item_id,
+                "summary": "Summary",
+                "interestingness": 5,
+                "claims": [claim],
+                "insights": [],
+            })
+            payload = evidence_payload(claim["claim_id"])
+            payload["claims"][0]["sources"] = []
+            api_metadata = {
+                "response_id": "response-closed-book",
+                "requested_model": pipeline.DEFAULT_NO_SEARCH_MODEL,
+                "response_model": pipeline.DEFAULT_NO_SEARCH_MODEL,
+                "generated_at": "2026-01-01T00:00:00+00:00",
+                "consulted_sources": [],
+            }
+
+            with working_directory(root), patch(
+                "pipeline.create_api_client", return_value=object()
+            ) as create_client, patch(
+                "pipeline.run_structured_response", return_value=(payload, api_metadata)
+            ) as run_response:
+                pipeline.stage_research(
+                    "2020-02-14", as_of=date(2026, 1, 1), no_search=True
+                )
+
+            create_client.assert_called_once_with(pipeline.DEFAULT_NO_SEARCH_MODEL)
+            self.assertEqual(run_response.call_args.args[1], pipeline.DEFAULT_NO_SEARCH_MODEL)
+            self.assertFalse(run_response.call_args.kwargs["use_web"])
+            self.assertEqual(run_response.call_args.kwargs["reasoning_effort"], "none")
+            self.assertIn("Do not search the web", run_response.call_args.args[2])
+            evidence = pipeline.read_json(article_dir / "evidence.json")
+            self.assertEqual(evidence["claims"][0]["research_status"], "sufficient")
+            self.assertEqual(evidence["claims"][0]["sources"], [])
+            self.assertEqual(
+                evidence["_meta"]["research_method"], pipeline.RESEARCH_METHOD_NO_SEARCH
+            )
+            manifest = pipeline.read_json(data_dir / "run.json")
+            self.assertEqual(manifest["research_model"], pipeline.DEFAULT_NO_SEARCH_MODEL)
+            self.assertEqual(manifest["research_method"], pipeline.RESEARCH_METHOD_NO_SEARCH)
+            self.assertEqual(manifest["research_reasoning_effort"], "none")
+
     def test_search_uses_independent_worker_limit_and_reports_progress(self):
         class EmptySearchResponse:
             def raise_for_status(self):

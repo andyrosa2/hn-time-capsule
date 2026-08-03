@@ -81,11 +81,17 @@ class Comment:
 SCHEMA_VERSION = 3
 EXTRACTION_PROMPT_VERSION = "3.2"
 EVIDENCE_PROMPT_VERSION = "3.1"
+NO_SEARCH_EVIDENCE_PROMPT_VERSION = "1.0"
 JUDGMENT_PROMPT_VERSION = "3.2"
 MIN_RESOLVED_FORECASTS = 5
 MIN_DISTINCT_ARTICLES = 3
 MIN_DISTINCT_TOPICS = 3
 PRIOR_STRENGTH = 5.0
+RESEARCH_SCOPE_ALL = "all_claims"
+RESEARCH_SCOPE_LEADERBOARD = "leaderboard_relevant"
+RESEARCH_METHOD_WEB = "web_search"
+RESEARCH_METHOD_NO_SEARCH = "model_knowledge"
+DEFAULT_NO_SEARCH_MODEL = "gpt-5.6-sol"
 LONG_CONTEXT_THRESHOLD = 272_000
 WEB_SEARCH_COST_USD = 0.01
 PRICING_VERSION = "2026-08-01"
@@ -104,12 +110,9 @@ MODEL_PRICING = {
     },
 }
 API_USAGE_LOCK = threading.Lock()
-API_BUDGET_CONDITION = threading.Condition(API_USAGE_LOCK)
 DATA_ROOT = Path("data")
 OUTPUT_ROOT = Path("output")
-MAX_API_COST_USD = None
-RESERVED_API_COST_USD = 0.0
-OPENROUTER_REQUEST_RESERVATION_USD = 0.50
+STOP_AFTER_COST_USD = None
 
 FORECAST_CATEGORIES = (
     "capabilities",
@@ -255,33 +258,17 @@ def append_api_usage(path: Path, record: dict) -> None:
             f.write(json.dumps(record, separators=(",", ":")) + "\n")
 
 
-def reserve_api_budget(usage_log: Path, reservation: float) -> None:
-    """Reserve room under the configured run-level cost ceiling."""
-    global RESERVED_API_COST_USD
-    if MAX_API_COST_USD is None:
+def enforce_api_budget(usage_log: Path) -> None:
+    """Apply a soft admission limit using only spend already recorded in the ledger."""
+    if STOP_AFTER_COST_USD is None:
         return
-    with API_BUDGET_CONDITION:
-        while True:
-            spent = summarize_api_usage(usage_log)["totals"]["estimated_cost_usd"]
-            if spent + reservation > MAX_API_COST_USD:
-                raise RuntimeError(
-                    f"API cost limit reached: spent=${spent:.6f}, "
-                    f"reserved=${RESERVED_API_COST_USD:.2f}, limit=${MAX_API_COST_USD:.2f}"
-                )
-            if spent + RESERVED_API_COST_USD + reservation <= MAX_API_COST_USD:
-                RESERVED_API_COST_USD += reservation
-                return
-            API_BUDGET_CONDITION.wait()
-
-
-def release_api_budget(reservation: float) -> None:
-    """Release a request reservation after its actual cost is recorded."""
-    global RESERVED_API_COST_USD
-    if MAX_API_COST_USD is None:
-        return
-    with API_BUDGET_CONDITION:
-        RESERVED_API_COST_USD = max(0.0, RESERVED_API_COST_USD - reservation)
-        API_BUDGET_CONDITION.notify_all()
+    with API_USAGE_LOCK:
+        spent = summarize_api_usage(usage_log)["totals"]["estimated_cost_usd"]
+    if spent >= STOP_AFTER_COST_USD:
+        raise RuntimeError(
+            f"API cost limit reached: recorded=${spent:.6f}, "
+            f"stop-after=${STOP_AFTER_COST_USD:.2f}"
+        )
 
 
 def summarize_api_usage(path: Path, unmetered_path: Path | None = None) -> dict:
@@ -1104,8 +1091,9 @@ def repair_unique_record_ids(records: list[dict], expected_ids: set[str]) -> tup
 
 
 def validate_evidence(payload: dict, claims: list[dict], as_of: date,
-                      consulted_sources: list[dict], fill_missing: bool = False) -> dict:
-    """Validate evidence coverage, search provenance, independence, and cutoff."""
+                      consulted_sources: list[dict], fill_missing: bool = False,
+                      require_sources: bool = True) -> dict:
+    """Validate outcome coverage, dates, and optional web-source provenance."""
     records = payload.get("claims", []) if isinstance(payload, dict) else []
     expected_ids = {claim["claim_id"] for claim in claims}
     records, warnings = repair_unique_record_ids(records, expected_ids)
@@ -1176,7 +1164,11 @@ def validate_evidence(payload: dict, claims: list[dict], as_of: date,
         if research_status not in {"sufficient", "insufficient", "already_decided"}:
             raise ValueError(f"Invalid research status for {record.get('claim_id')}")
 
-        if research_status in {"sufficient", "already_decided"} and len(source_domains) < 2:
+        if (
+            require_sources
+            and research_status in {"sufficient", "already_decided"}
+            and len(source_domains) < 2
+        ):
             research_status = "insufficient"
             warnings.append(
                 f"Downgraded {record['claim_id']!r} to insufficient: fewer than two domains"
@@ -1312,17 +1304,19 @@ def validate_judgments(payload: dict, claims: list[dict], as_of: date) -> dict:
 
 def run_structured_response(client, model: str, prompt: str, schema: dict, name: str,
                             use_web: bool = False, usage_log: Path | None = None,
-                            usage_context: dict | None = None) -> tuple[dict, dict]:
+                            usage_context: dict | None = None,
+                            reasoning_effort: str | None = None) -> tuple[dict, dict]:
     """Call Responses with strict JSON and retain a reproducibility manifest."""
     if is_openrouter_model(model):
         return run_openrouter_structured_response(
-            model, prompt, schema, name, use_web, usage_log, usage_context
+            model, prompt, schema, name, use_web, usage_log, usage_context,
+            reasoning_effort,
         )
     request = {
         "model": model,
         "input": prompt,
         "service_tier": "default",
-        "reasoning": {"effort": "medium"},
+        "reasoning": {"effort": reasoning_effort or "medium"},
         "text": {
             "format": {
                 "type": "json_schema",
@@ -1339,6 +1333,8 @@ def run_structured_response(client, model: str, prompt: str, schema: dict, name:
             "include": ["web_search_call.action.sources"],
         })
 
+    if usage_log is not None:
+        enforce_api_budget(usage_log)
     response = client.responses.create(**request)
     raw_response = response.model_dump(warnings=False)
     usage = api_usage_record(raw_response, usage_context)
@@ -1449,7 +1445,8 @@ def cache_openrouter_response(usage_log: Path, raw_response: dict) -> Path:
 
 def run_openrouter_structured_response(model: str, prompt: str, schema: dict, name: str,
                                        use_web: bool, usage_log: Path | None,
-                                       usage_context: dict | None) -> tuple[dict, dict]:
+                                       usage_context: dict | None,
+                                       reasoning_effort: str | None = None) -> tuple[dict, dict]:
     """Run an OpenRouter model with recoverable agentic web research."""
     if usage_log is None:
         raise ValueError("OpenRouter responses require a usage log for recovery")
@@ -1466,6 +1463,8 @@ def run_openrouter_structured_response(model: str, prompt: str, schema: dict, na
             },
         },
     }
+    if reasoning_effort is not None:
+        body["reasoning"] = {"effort": reasoning_effort}
     if use_web:
         body.update({
             "input": (
@@ -1485,15 +1484,12 @@ def run_openrouter_structured_response(model: str, prompt: str, schema: dict, na
             "max_tool_calls": 15,
         })
 
-    reserve_api_budget(usage_log, OPENROUTER_REQUEST_RESERVATION_USD)
-    try:
-        raw_response = post_openrouter_response(body)
-        response_file = cache_openrouter_response(usage_log, raw_response)
-        usage = api_usage_record(raw_response, {**(usage_context or {}), "provider": "openrouter"})
-        usage["response_cache"] = str(response_file)
-        append_api_usage(usage_log, usage)
-    finally:
-        release_api_budget(OPENROUTER_REQUEST_RESERVATION_USD)
+    enforce_api_budget(usage_log)
+    raw_response = post_openrouter_response(body)
+    response_file = cache_openrouter_response(usage_log, raw_response)
+    usage = api_usage_record(raw_response, {**(usage_context or {}), "provider": "openrouter"})
+    usage["response_cache"] = str(response_file)
+    append_api_usage(usage_log, usage)
     if raw_response.get("status") != "completed":
         raise RuntimeError(f"Incomplete OpenRouter response: {raw_response.get('status')}")
     output_text = raw_response_output_text(raw_response)
@@ -1518,20 +1514,19 @@ def run_openrouter_structured_response(model: str, prompt: str, schema: dict, na
                 },
             },
         }
-        reserve_api_budget(usage_log, OPENROUTER_REQUEST_RESERVATION_USD)
-        try:
-            formatter_response = post_openrouter_response(formatter_body)
-            formatter_file = cache_openrouter_response(usage_log, formatter_response)
-            formatter_context = {
-                **(usage_context or {}),
-                "stage": f"{(usage_context or {}).get('stage', 'unknown')}_format",
-                "provider": "openrouter",
-            }
-            formatter_usage = api_usage_record(formatter_response, formatter_context)
-            formatter_usage["response_cache"] = str(formatter_file)
-            append_api_usage(usage_log, formatter_usage)
-        finally:
-            release_api_budget(OPENROUTER_REQUEST_RESERVATION_USD)
+        if reasoning_effort is not None:
+            formatter_body["reasoning"] = {"effort": reasoning_effort}
+        enforce_api_budget(usage_log)
+        formatter_response = post_openrouter_response(formatter_body)
+        formatter_file = cache_openrouter_response(usage_log, formatter_response)
+        formatter_context = {
+            **(usage_context or {}),
+            "stage": f"{(usage_context or {}).get('stage', 'unknown')}_format",
+            "provider": "openrouter",
+        }
+        formatter_usage = api_usage_record(formatter_response, formatter_context)
+        formatter_usage["response_cache"] = str(formatter_file)
+        append_api_usage(usage_log, formatter_usage)
         if formatter_response.get("status") != "completed":
             raise RuntimeError(
                 f"Incomplete OpenRouter formatter response: {formatter_response.get('status')}"
@@ -1642,6 +1637,78 @@ def public_evidence(evidence: dict) -> dict:
     }
 
 
+def leaderboard_research_selection(extractions: list[dict]) -> dict:
+    """Select every claim from authors who could structurally qualify for the leaderboard."""
+    claims = [
+        (extraction["article_id"], claim)
+        for extraction in extractions
+        for claim in extraction.get("claims", [])
+    ]
+    author_units = {}
+    author_articles = {}
+    author_categories = {}
+    for article_id, claim in claims:
+        author = claim.get("author")
+        if not is_attributable_author(author):
+            continue
+        author_units.setdefault(author, set()).add((article_id, claim["category"]))
+        author_articles.setdefault(author, set()).add(article_id)
+        author_categories.setdefault(author, set()).add(claim["category"])
+
+    selected_authors = {
+        author
+        for author, units in author_units.items()
+        if len(units) >= MIN_RESOLVED_FORECASTS
+        and len(author_articles[author]) >= MIN_DISTINCT_ARTICLES
+        and len(author_categories[author]) >= MIN_DISTINCT_TOPICS
+    }
+    selected_claim_ids = {
+        claim["claim_id"]
+        for _, claim in claims
+        if claim.get("author") in selected_authors
+    }
+    selected_article_ids = {
+        article_id
+        for article_id, claim in claims
+        if claim["claim_id"] in selected_claim_ids
+    }
+    return {
+        "selected_authors": selected_authors,
+        "selected_claim_ids": selected_claim_ids,
+        "selected_article_ids": selected_article_ids,
+        "total_authors": len(author_units),
+        "total_claims": len(claims),
+    }
+
+
+def complete_research_scope(claims: list[dict], evidence: dict, research_scope: str) -> dict:
+    """Preserve unselected claims as explicit, deterministic, unscored records."""
+    evidence_by_id = {item["claim_id"]: item for item in evidence["claims"]}
+    completed = []
+    for claim in claims:
+        claim_id = claim["claim_id"]
+        if claim_id in evidence_by_id:
+            completed.append(evidence_by_id[claim_id])
+            continue
+        if research_scope != RESEARCH_SCOPE_LEADERBOARD:
+            raise ValueError(f"Research omitted in-scope claim {claim_id}")
+        completed.append({
+            "claim_id": claim_id,
+            "research_status": "not_researched",
+            "outcome_summary": (
+                "Not selected by the leaderboard-relevant research scope because this "
+                "forecaster cannot structurally meet the leaderboard eligibility thresholds."
+            ),
+            "decidable_at": None,
+            "resolution_date": None,
+            "sources": [],
+        })
+    result = {"claims": completed}
+    if evidence.get("warnings"):
+        result["warnings"] = evidence["warnings"]
+    return result
+
+
 def build_research_prompt(article: Article, claims: list[dict], as_of: date) -> str:
     """Build a web-grounding request without commenter identities."""
     return "\n".join([
@@ -1660,6 +1727,32 @@ def build_research_prompt(article: Article, claims: list[dict], as_of: date) -> 
         "decidable_at or that temporal ordering cannot be established.",
         "Cite only pages you opened through web search and whose publication date you can establish.",
         "If a source date cannot be established, omit that source and mark the evidence insufficient if needed.",
+        "Do not decide whether the forecast is correct; produce a neutral outcome dossier.",
+        f"Article title: {article.title}",
+        f"Article published: {article.published_at or 'Unknown'}",
+        "Forecasts:",
+        json.dumps([public_claim(claim) for claim in claims], indent=2),
+    ])
+
+
+def build_no_search_research_prompt(article: Article, claims: list[dict], as_of: date) -> str:
+    """Build a closed-book outcome request without tools, browsing, or citations."""
+    return "\n".join([
+        "Assess what happened to each historical forecast below using only facts available in "
+        "your pretrained knowledge.",
+        "Do not search the web, call tools, invent citations, or claim knowledge you do not have.",
+        f"Consider only outcomes publicly decidable on or before {as_of.isoformat()}.",
+        "Mark an assessment sufficient only when your existing knowledge confidently establishes "
+        "the outcome and when it became publicly decidable. Otherwise mark it insufficient.",
+        "For each claim, report decidable_at as the earliest date its outcome could be established "
+        "from public facts; this can differ from the event's resolution_date.",
+        "When decidable_at is on the same calendar date as comment_created_at, provide a "
+        "timezone-aware ISO 8601 timestamp only if your knowledge establishes the ordering; "
+        "otherwise mark the assessment insufficient.",
+        "Use already_decided only when you confidently know decidable_at was on or before "
+        "comment_created_at. Such a statement was never an eligible forecast.",
+        "Use sufficient only when decidable_at is after comment_created_at.",
+        "Return an empty sources array for every claim.",
         "Do not decide whether the forecast is correct; produce a neutral outcome dossier.",
         f"Article title: {article.title}",
         f"Article published: {article.published_at or 'Unknown'}",
@@ -2186,44 +2279,120 @@ def stage_extract(target_date: str, model: str = "gpt-5.6-luna", max_workers: in
 
 
 def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: int = 40,
-                   as_of: date | None = None):
-    """Stage 4: Build a cited outcome dossier with mandatory web search."""
+                   as_of: date | None = None, leaderboard_only: bool = False,
+                   no_search: bool = False,
+                   no_search_model: str = DEFAULT_NO_SEARCH_MODEL):
+    """Stage 4: Build a web-grounded or closed-book outcome dossier."""
     from dotenv import load_dotenv
     load_dotenv()
-    client = create_api_client(model)
+    research_model = no_search_model if no_search else model
+    research_method = RESEARCH_METHOD_NO_SEARCH if no_search else RESEARCH_METHOD_WEB
+    research_prompt_version = (
+        NO_SEARCH_EVIDENCE_PROMPT_VERSION if no_search else EVIDENCE_PROMPT_VERSION
+    )
+    reasoning_effort = "none" if no_search else None
+    client = create_api_client(research_model)
     data_dir = get_data_dir(target_date)
     usage_log = data_dir / "api_usage.jsonl"
-    prior_responses = latest_api_usage_records(usage_log, "research", model)
+    prior_responses = latest_api_usage_records(usage_log, "research", research_model)
     evaluation_date = as_of or date.today()
-    jobs = []
+    research_scope = (
+        RESEARCH_SCOPE_LEADERBOARD if leaderboard_only else RESEARCH_SCOPE_ALL
+    )
+    article_inputs = []
     for article_dir in sorted(data_dir.iterdir()):
         if not article_dir.is_dir() or not (article_dir / "extraction.json").exists():
             continue
         article = Article(**read_json(article_dir / "meta.json"))
         extraction = read_json(article_dir / "extraction.json")
-        prompt = build_research_prompt(article, extraction["claims"], evaluation_date)
-        expected_metadata = {
-            "requested_model": model,
-            "prompt_version": EVIDENCE_PROMPT_VERSION,
-            "evaluation_as_of": evaluation_date.isoformat(),
-            "input_sha256": text_digest(prompt),
-            **model_runtime_metadata(model),
+        article_inputs.append((article_dir, article, extraction))
+
+    all_extractions = [extraction for _, _, extraction in article_inputs]
+    all_claim_ids = {
+        claim["claim_id"]
+        for extraction in all_extractions
+        for claim in extraction.get("claims", [])
+    }
+    if leaderboard_only:
+        selection = leaderboard_research_selection(all_extractions)
+        selected_claim_ids = selection["selected_claim_ids"]
+        print(
+            "Leaderboard research preselection: "
+            f"{len(selection['selected_authors']):,} of {selection['total_authors']:,} authors, "
+            f"{len(selected_claim_ids):,} of {selection['total_claims']:,} claims, "
+            f"{len(selection['selected_article_ids']):,} articles",
+            flush=True,
+        )
+    else:
+        selected_claim_ids = all_claim_ids
+        selection = {
+            "selected_authors": {
+                claim["author"]
+                for extraction in all_extractions
+                for claim in extraction.get("claims", [])
+                if is_attributable_author(claim.get("author"))
+            },
+            "selected_article_ids": {
+                extraction["article_id"]
+                for extraction in all_extractions
+                if extraction.get("claims")
+            },
+            "total_authors": len({
+                claim["author"]
+                for extraction in all_extractions
+                for claim in extraction.get("claims", [])
+                if is_attributable_author(claim.get("author"))
+            }),
+            "total_claims": len(all_claim_ids),
         }
+    jobs = []
+    for article_dir, article, extraction in article_inputs:
+        selected_claims = [
+            claim for claim in extraction["claims"]
+            if claim["claim_id"] in selected_claim_ids
+        ]
+        prompt = (
+            build_no_search_research_prompt(article, selected_claims, evaluation_date)
+            if no_search
+            else build_research_prompt(article, selected_claims, evaluation_date)
+        )
+        expected_metadata = {
+            "requested_model": research_model,
+            "prompt_version": research_prompt_version,
+            "evaluation_as_of": evaluation_date.isoformat(),
+            "research_scope": research_scope,
+            "input_sha256": text_digest(prompt),
+            **model_runtime_metadata(research_model),
+        }
+        if no_search:
+            expected_metadata.update({
+                "research_method": research_method,
+                "reasoning_effort": reasoning_effort,
+            })
         evidence_file = article_dir / "evidence.json"
         if cache_matches(evidence_file, expected_metadata):
             continue
-        jobs.append((article_dir, article, extraction, prompt, expected_metadata))
+        jobs.append((
+            article_dir, article, extraction, selected_claims, prompt, expected_metadata,
+        ))
 
     if not jobs:
         print("No articles to research.")
         return
 
-    print(f"Researching outcomes for {len(jobs)} articles with {max_workers} workers...")
+    selected_jobs = sum(bool(job[3]) for job in jobs)
+    research_description = "closed-book assessment" if no_search else "web research"
+    print(
+        f"Preparing evidence for {len(jobs)} articles with {max_workers} workers; "
+        f"{selected_jobs} require {research_description} with {research_model}..."
+    )
 
     def research_one(job):
-        article_dir, article, extraction, prompt, expected_metadata = job
+        (
+            article_dir, article, extraction, selected_claims, prompt, expected_metadata,
+        ) = job
         claims = extraction["claims"]
-        if claims:
+        if selected_claims:
             evidence = None
             recovery_error = None
             prior_usage = prior_responses.get(article.item_id)
@@ -2232,28 +2401,36 @@ def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: i
             }:
                 try:
                     payload, api_metadata = retrieve_structured_response(
-                        client, prior_usage, model
+                        client, prior_usage, research_model,
+                        include_web_sources=not no_search,
                     )
                     evidence = validate_evidence(
-                        payload, claims, evaluation_date, api_metadata["consulted_sources"],
+                        payload, selected_claims, evaluation_date,
+                        api_metadata["consulted_sources"],
                         fill_missing=True,
+                        require_sources=not no_search,
                     )
                 except Exception as exc:
                     recovery_error = f"{type(exc).__name__}: {exc}"
             if evidence is None:
                 payload, api_metadata = run_structured_response(
-                    client, model, prompt, EVIDENCE_SCHEMA, "forecast_evidence", use_web=True,
+                    client, research_model, prompt, EVIDENCE_SCHEMA, "forecast_evidence",
+                    use_web=not no_search,
                     usage_log=usage_log,
                     usage_context={
                         "stage": "research",
                         "article_id": article.item_id,
-                        "prompt_version": EVIDENCE_PROMPT_VERSION,
+                        "prompt_version": research_prompt_version,
                         "evaluation_as_of": evaluation_date.isoformat(),
+                        "research_method": research_method,
                         "input_sha256": expected_metadata["input_sha256"],
                     },
+                    reasoning_effort=reasoning_effort,
                 )
                 evidence = validate_evidence(
-                    payload, claims, evaluation_date, api_metadata["consulted_sources"]
+                    payload, selected_claims, evaluation_date,
+                    api_metadata["consulted_sources"],
+                    require_sources=not no_search,
                 )
                 if recovery_error:
                     api_metadata["recovery_error"] = recovery_error
@@ -2261,11 +2438,12 @@ def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: i
             evidence = {"claims": []}
             api_metadata = {
                 "response_id": None,
-                "requested_model": model,
+                "requested_model": research_model,
                 "response_model": None,
                 "generated_at": datetime.now(timezone.utc).isoformat(),
                 "consulted_sources": [],
             }
+        evidence = complete_research_scope(claims, evidence, research_scope)
         evidence.update({
             "schema_version": SCHEMA_VERSION,
             "article_id": article.item_id,
@@ -2277,16 +2455,31 @@ def stage_research(target_date: str, model: str = "gpt-5.6-luna", max_workers: i
         })
         write_json(article_dir / "evidence.json", evidence)
         source_count = sum(len(item["sources"]) for item in evidence["claims"])
-        return f"{source_count} cited sources"
+        not_researched = sum(
+            item["research_status"] == "not_researched" for item in evidence["claims"]
+        )
+        suffix = f", {not_researched} not researched" if not_researched else ""
+        if no_search:
+            assessed = len(selected_claims)
+            return f"{assessed} closed-book assessments{suffix}"
+        return f"{source_count} cited sources{suffix}"
 
     run_article_jobs(
         jobs, research_one, max_workers, "Research", usage_log, allow_partial=True
     )
     update_run_manifest(
         data_dir,
-        research_model=model,
-        evidence_prompt_version=EVIDENCE_PROMPT_VERSION,
+        research_model=research_model,
+        evidence_prompt_version=research_prompt_version,
         evaluation_as_of=evaluation_date.isoformat(),
+        research_method=research_method,
+        research_reasoning_effort=reasoning_effort,
+        research_scope=research_scope,
+        research_selected_authors=len(selection["selected_authors"]),
+        research_selected_claims=len(selected_claim_ids),
+        research_selected_articles=len(selection["selected_article_ids"]),
+        research_total_authors=selection["total_authors"],
+        research_total_claims=selection["total_claims"],
     )
     print(f"\nResearch complete. Results in {data_dir}")
 
@@ -2297,6 +2490,7 @@ def _enforce_evidence_status(judgments: dict, evidence: dict) -> None:
         status = status_by_id[judgment["claim_id"]]
         expected_outcome = {
             "insufficient": "unresolved",
+            "not_researched": "unresolved",
             "already_decided": "already_decided",
         }.get(status)
         if expected_outcome and judgment["outcome"] != expected_outcome:
@@ -2328,6 +2522,14 @@ def complete_grader_judgments(graded: dict, claims: list[dict], evidence: dict) 
                     f"Excluded from scoring because the outcome was publicly decidable by "
                     f"{decidable_at}, not after this statement was written."
                 ),
+            })
+        elif status == "not_researched":
+            completed.append({
+                "claim_id": claim_id,
+                "outcome": "unresolved",
+                "confidence": 1.0,
+                "resolution_date": None,
+                "rationale": "Not selected by the leaderboard-relevant research scope.",
             })
         else:
             completed.append({
@@ -2388,6 +2590,13 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
             "adjudicator_model": adjudicator,
             "prompt_version": JUDGMENT_PROMPT_VERSION,
             "evaluation_as_of": evaluation_date.isoformat(),
+            "research_scope": evidence.get("_meta", {}).get(
+                "research_scope", RESEARCH_SCOPE_ALL
+            ),
+            "evaluation_input_sha256": text_digest(json.dumps({
+                "claims": [public_claim(claim) for claim in extraction["claims"]],
+                "evidence": public_evidence(evidence),
+            }, sort_keys=True)),
             "input_sha256": text_digest(prompt),
             **model_runtime_metadata(model),
         }
@@ -2550,10 +2759,15 @@ def stage_judge(target_date: str, model: str = "gpt-5.6-luna", max_workers: int 
 
 def stage_analyze(target_date: str, model: str = "gpt-5.6-luna", max_workers: int = 40,
                   graders: int = 2, adjudicator_model: str | None = None,
-                  as_of: date | None = None):
+                  as_of: date | None = None, leaderboard_only: bool = False,
+                  no_search: bool = False,
+                  no_search_model: str = DEFAULT_NO_SEARCH_MODEL):
     """Run the separated extraction, research, and judging stages."""
     stage_extract(target_date, model, max_workers)
-    stage_research(target_date, model, max_workers, as_of)
+    stage_research(
+        target_date, model, max_workers, as_of, leaderboard_only,
+        no_search, no_search_model,
+    )
     stage_judge(target_date, model, max_workers, graders, adjudicator_model, as_of)
 
 
@@ -3534,7 +3748,12 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
     already_decided_claims = [
         claim for claim in claims if claim.get("research_status") == "already_decided"
     ]
-    eligible_forecasts = len(claims) - len(already_decided_claims)
+    not_researched_claims = [
+        claim for claim in claims if claim.get("research_status") == "not_researched"
+    ]
+    eligible_forecasts = (
+        len(claims) - len(already_decided_claims) - len(not_researched_claims)
+    )
     sufficient_claims = [
         claim for claim in claims if claim.get("research_status") == "sufficient"
     ]
@@ -3592,6 +3811,11 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
         f"{len(already_decided_claims)} already-decided excluded, {len(insights)} "
         f"insight{'s' if len(insights) != 1 else ''}"
     )
+    if not_researched_claims:
+        print(
+            f"Research scope: {len(not_researched_claims)} forecasts intentionally not researched; "
+            f"{eligible_forecasts} researched and eligible for resolution"
+        )
     print(
         f"Source access: {readable_articles} readable article bodies, "
         f"{unreadable_articles} unavailable ({comment_only_stories} evaluated from HN comments)"
@@ -3639,6 +3863,7 @@ def stage_run_report(target_date: str, elapsed_seconds: float) -> dict:
         "forecasts": len(claims),
         "resolved": len(resolved_claims),
         "already_decided": len(already_decided_claims),
+        "not_researched": len(not_researched_claims),
         "eligible_forecasters": len(eligible_users),
         "usage": usage,
     }
@@ -3672,6 +3897,9 @@ def comparison_snapshot(data_dir: Path) -> dict:
     already_decided = [
         claim for claim in claims if claim.get("research_status") == "already_decided"
     ]
+    not_researched = [
+        claim for claim in claims if claim.get("research_status") == "not_researched"
+    ]
     adjudicated = [claim for claim in claims if claim.get("decision_source") == "adjudication"]
     citations = [
         source.get("url")
@@ -3691,6 +3919,7 @@ def comparison_snapshot(data_dir: Path) -> dict:
         "resolved": len(resolved),
         "sufficient": len(sufficient),
         "already_decided": len(already_decided),
+        "not_researched": len(not_researched),
         "citations": len(citations),
         "unique_citations": len(set(citations)),
         "adjudicated": len(adjudicated),
@@ -3818,8 +4047,8 @@ def main():
         help="Store data and reports under runs/<name> instead of the baseline roots",
     )
     parser.add_argument(
-        "--max-cost", type=float,
-        help="Stop admitting API requests when actual plus reserved USD reaches this limit",
+        "--stop-after-cost", type=float,
+        help="Stop new API calls once recorded spend reaches this USD amount; in-flight calls may finish",
     )
     parser.add_argument(
         "--analysis-workers", type=int, default=40,
@@ -3833,6 +4062,27 @@ def main():
     parser.add_argument("--adjudicator-model", help="Model used to adjudicate grader disagreements")
     parser.add_argument("--as-of", default=date.today().isoformat(),
                         help="Evidence cutoff date recorded in evaluation artifacts (YYYY-MM-DD)")
+    parser.add_argument(
+        "--leaderboard-research-only",
+        action="store_true",
+        help=(
+            "Research only claims by authors who could structurally meet the leaderboard "
+            "thresholds; preserve all other claims as unresearched and unscored"
+        ),
+    )
+    parser.add_argument(
+        "--no-search", "-no-search",
+        action="store_true",
+        help="Research from model knowledge without web search or citations",
+    )
+    parser.add_argument(
+        "--no-search-model", "-no-search-model",
+        default=DEFAULT_NO_SEARCH_MODEL,
+        help=(
+            "Model used only for --no-search research "
+            f"(default: {DEFAULT_NO_SEARCH_MODEL}; reasoning effort: none)"
+        ),
+    )
     parser.add_argument("--clean-stage",
                         choices=["fetch", "prompt", "extract", "research", "judge", "analyze", "parse"],
                         help="For clean: only clean this stage and downstream (default: all)")
@@ -3840,9 +4090,8 @@ def main():
 
     args = parser.parse_args()
 
-    global MAX_API_COST_USD, RESERVED_API_COST_USD
-    MAX_API_COST_USD = args.max_cost
-    RESERVED_API_COST_USD = 0.0
+    global STOP_AFTER_COST_USD
+    STOP_AFTER_COST_USD = args.stop_after_cost
 
     try:
         configure_run_paths(args.run_name)
@@ -3870,8 +4119,10 @@ def main():
         parser.error("--fetch-workers must be at least 1")
     if args.graders < 2:
         parser.error("--graders must be at least 2")
-    if args.max_cost is not None and args.max_cost <= 0:
-        parser.error("--max-cost must be greater than zero")
+    if args.stop_after_cost is not None and args.stop_after_cost <= 0:
+        parser.error("--stop-after-cost must be greater than zero")
+    if not args.no_search_model.strip():
+        parser.error("--no-search-model cannot be empty")
 
     if args.run_name and args.stage in {"all", "fetch"}:
         seed_named_run_from_baseline(target_date, args.limit)
@@ -3893,7 +4144,10 @@ def main():
     elif args.stage == "extract":
         stage_extract(target_date, args.model, args.analysis_workers)
     elif args.stage == "research":
-        stage_research(target_date, args.model, args.analysis_workers, evaluation_date)
+        stage_research(
+            target_date, args.model, args.analysis_workers, evaluation_date,
+            args.leaderboard_research_only, args.no_search, args.no_search_model,
+        )
     elif args.stage == "judge":
         stage_judge(
             target_date, args.model, args.analysis_workers, args.graders,
@@ -3902,7 +4156,8 @@ def main():
     elif args.stage == "analyze":
         stage_analyze(
             target_date, args.model, args.analysis_workers, args.graders,
-            args.adjudicator_model, evaluation_date,
+            args.adjudicator_model, evaluation_date, args.leaderboard_research_only,
+            args.no_search, args.no_search_model,
         )
     elif args.stage == "parse":
         stage_parse(target_date)
@@ -3914,7 +4169,8 @@ def main():
         stage_prompt(target_date, args.analysis_workers)
         stage_analyze(
             target_date, args.model, args.analysis_workers, args.graders,
-            args.adjudicator_model, evaluation_date,
+            args.adjudicator_model, evaluation_date, args.leaderboard_research_only,
+            args.no_search, args.no_search_model,
         )
         stage_parse(target_date)
         stage_render(target_date)
