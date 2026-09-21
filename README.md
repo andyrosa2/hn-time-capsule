@@ -19,6 +19,10 @@ General opinions, ethical concerns, and technical explanations can be retained a
 
 99% of this repo was vibe coded in a few hours with Opus 4.5. Code is provided as is and I don't intend to support it.
 
+## TODO
+
+This project is not done. The pipeline, methodology, generated data, and reports are still works in progress and may change.
+
 ## Setup
 
 ```bash
@@ -87,28 +91,28 @@ Long-running stages also stream detailed progress: every serial HN discovery req
 
 These are observed results from the local 300-story corpus on August 2, 2026. Luna and DeepSeek used 40 analysis workers; MiMo used 10. Each stage's Completed/Errors/Cost/Time/Throughput/Cost per story are scoped to that stage alone; **End-to-end** rolls the same six numbers up to only the stories that finished extraction, research, and judgment. Cost includes every paid ledger entry, including unsuccessful attempts, and Cost / story divides that spend by completed artifacts. Time is running time, not wall-clock span: it is the time between a stage's first and last billed record with idle gaps longer than 30 minutes removed, so a genuine stall (an API key budget limit, a manual resume) doesn't get counted as work, while normal lulls between concurrent workers finishing do. Errors counts distinct stories billed at that stage whose artifact does not currently exist (a story can be billed more than once before it produces a usable result, or not at all).
 
-| Run | Conditions | Effort | Stage | Completed | Errors | API calls | Web searches | Cost | Time (min) | Throughput (stories/min) | Cost / story |
-| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `gpt-5.6-luna` | og | medium | Extract | 300 | 0 | 348 | 0 | $3.059 | 20.06 | 14.95 | $0.010 |
-| `gpt-5.6-luna` | og | medium | Research | 300 | 0 | 263 | 2,097 | $26.440 | 25.59 | 11.72 | $0.088 |
-| `gpt-5.6-luna` | og | medium | Judge | 300 | 0 | 628 | 0 | $0.924 | 23.19 | 12.94 | $0.003 |
-| `gpt-5.6-luna` | og | medium | **End-to-end** | **300** | **0** | **1,239** | **2,097** | **$30.424** | **31.36** | **9.57** | **$0.101** |
-| `gpt-5.6-luna` | leaderboard-only | medium | Extract | 300 | 0 | 348 | 0 | $3.034 | 3.01 | 99.68 | $0.010 |
-| `gpt-5.6-luna` | leaderboard-only | medium | Research | 300 | 0 | 136 | 928 | $11.427 | 4.85 | 61.92 | $0.038 |
-| `gpt-5.6-luna` | leaderboard-only | medium | Judge | 300 | 0 | 226 | 0 | $0.184 | 0.51 | 588.48 | $0.001 |
-| `gpt-5.6-luna` | leaderboard-only | medium | **End-to-end** | **300** | **0** | **710** | **928** | **$14.646** | **9.04** | **33.19** | **$0.049** |
-| `gpt-5.6-luna` | leaderboard-only + no-search (Sol research) | medium / none | Extract | 300 | 0 | 343 | 0 | $3.010 | 8.05 | 37.27 | $0.010 |
-| `gpt-5.6-luna` | leaderboard-only + no-search (Sol research) | medium / none | Research | 300 | 0 | 139 | 0 | $2.141 | 0.45 | 668.67 | $0.007 |
-| `gpt-5.6-luna` | leaderboard-only + no-search (Sol research) | medium / none | Judge | 300 | 0 | 53 | 0 | $0.030 | 0.23 | 1,313.40 | $0.000 |
-| `gpt-5.6-luna` | leaderboard-only + no-search (Sol research) | medium / none | **End-to-end** | **300** | **0** | **535** | **0** | **$5.182** | **8.95** | **33.51** | **$0.017** |
-| `deepseek/deepseek-v4-pro` | og | xhigh | Extract | 131 | 9 | 170 | 0 | $7.429 | 80.10 | 1.64 | $0.057 |
-| `deepseek/deepseek-v4-pro` | og | xhigh | Research | 114 | 5 | 144 | 1,279 | $12.114 | 70.07 | 1.63 | $0.106 |
-| `deepseek/deepseek-v4-pro` | og | xhigh | Judge | 114 | 0 | 174 | 0 | $1.385 | 8.74 | 13.04 | $0.012 |
-| `deepseek/deepseek-v4-pro` | og | xhigh | **End-to-end** | **114** | **186** | **488** | **1,279** | **$20.927** | **160.59** | **0.71** | **$0.184** |
-| `xiaomi/mimo-v2.5` | og | provider default | Extract | 120 | 179 | 438 | 0 | $5.043 | 163.29 | 0.73 | $0.042 |
-| `xiaomi/mimo-v2.5` | og | provider default | Research | 120 | 16 | 70 | 480 | $3.126 | 21.13 | 5.68 | $0.026 |
-| `xiaomi/mimo-v2.5` | og | provider default | Judge | 120 | 0 | 65 | 0 | $0.115 | 5.70 | 21.04 | $0.001 |
-| `xiaomi/mimo-v2.5` | og | provider default | **End-to-end** | **120** | **180** | **573** | **480** | **$8.284** | **214.84** | **0.56** | **$0.069** |
+| Run                          | Conditions                                  | Effort           | Stage                |     Completed |        Errors |       API calls |    Web searches |              Cost |       Time (min) | Throughput (stories/min) |     Cost / story |
+| ---------------------------- | ------------------------------------------- | ---------------- | -------------------- | ------------: | ------------: | --------------: | --------------: | ----------------: | ---------------: | -----------------------: | ---------------: |
+| `gpt-5.6-luna`             | og                                          | medium           | Extract              |           300 |             0 |             348 |               0 |            $3.059 |            20.06 |                    14.95 |           $0.010 |
+| `gpt-5.6-luna`             | og                                          | medium           | Research             |           300 |             0 |             263 |           2,097 |           $26.440 |            25.59 |                    11.72 |           $0.088 |
+| `gpt-5.6-luna`             | og                                          | medium           | Judge                |           300 |             0 |             628 |               0 |            $0.924 |            23.19 |                    12.94 |           $0.003 |
+| `gpt-5.6-luna`             | og                                          | medium           | **End-to-end** | **300** |   **0** | **1,239** | **2,097** | **$30.424** |  **31.36** |           **9.57** | **$0.101** |
+| `gpt-5.6-luna`             | leaderboard-only                            | medium           | Extract              |           300 |             0 |             348 |               0 |            $3.034 |             3.01 |                    99.68 |           $0.010 |
+| `gpt-5.6-luna`             | leaderboard-only                            | medium           | Research             |           300 |             0 |             136 |             928 |           $11.427 |             4.85 |                    61.92 |           $0.038 |
+| `gpt-5.6-luna`             | leaderboard-only                            | medium           | Judge                |           300 |             0 |             226 |               0 |            $0.184 |             0.51 |                   588.48 |           $0.001 |
+| `gpt-5.6-luna`             | leaderboard-only                            | medium           | **End-to-end** | **300** |   **0** |   **710** |   **928** | **$14.646** |   **9.04** |          **33.19** | **$0.049** |
+| `gpt-5.6-luna`             | leaderboard-only + no-search (Sol research) | medium / none    | Extract              |           300 |             0 |             343 |               0 |            $3.010 |             8.05 |                    37.27 |           $0.010 |
+| `gpt-5.6-luna`             | leaderboard-only + no-search (Sol research) | medium / none    | Research             |           300 |             0 |             139 |               0 |            $2.141 |             0.45 |                   668.67 |           $0.007 |
+| `gpt-5.6-luna`             | leaderboard-only + no-search (Sol research) | medium / none    | Judge                |           300 |             0 |              53 |               0 |            $0.030 |             0.23 |                 1,313.40 |           $0.000 |
+| `gpt-5.6-luna`             | leaderboard-only + no-search (Sol research) | medium / none    | **End-to-end** | **300** |   **0** |   **535** |     **0** |  **$5.182** |   **8.95** |          **33.51** | **$0.017** |
+| `deepseek/deepseek-v4-pro` | og                                          | xhigh            | Extract              |           131 |             9 |             170 |               0 |            $7.429 |            80.10 |                     1.64 |           $0.057 |
+| `deepseek/deepseek-v4-pro` | og                                          | xhigh            | Research             |           114 |             5 |             144 |           1,279 |           $12.114 |            70.07 |                     1.63 |           $0.106 |
+| `deepseek/deepseek-v4-pro` | og                                          | xhigh            | Judge                |           114 |             0 |             174 |               0 |            $1.385 |             8.74 |                    13.04 |           $0.012 |
+| `deepseek/deepseek-v4-pro` | og                                          | xhigh            | **End-to-end** | **114** | **186** |   **488** | **1,279** | **$20.927** | **160.59** |           **0.71** | **$0.184** |
+| `xiaomi/mimo-v2.5`         | og                                          | provider default | Extract              |           120 |           179 |             438 |               0 |            $5.043 |           163.29 |                     0.73 |           $0.042 |
+| `xiaomi/mimo-v2.5`         | og                                          | provider default | Research             |           120 |            16 |              70 |             480 |            $3.126 |            21.13 |                     5.68 |           $0.026 |
+| `xiaomi/mimo-v2.5`         | og                                          | provider default | Judge                |           120 |             0 |              65 |               0 |            $0.115 |             5.70 |                    21.04 |           $0.001 |
+| `xiaomi/mimo-v2.5`         | og                                          | provider default | **End-to-end** | **120** | **180** |   **573** |   **480** |  **$8.284** | **214.84** |           **0.56** | **$0.069** |
 
 The rows are not a quality comparison; they measure completion and cost, not forecast accuracy. The `og` Luna condition finished the full 300-story corpus cleanly (0 errors at every stage) with no gap over 30 minutes anywhere. The `leaderboard-only` Luna condition was a separate 300-story run over identical source inputs; its fresh extraction selected 59 of 2,225 attributable authors, 528 of 4,193 claims, and 136 articles for research. It cost $14.646 end to end, including $11.427 for research, while retaining the other 3,665 claims as explicitly unresearched and unscored. The no-search condition was another isolated run over those same 300 source inputs. Its fresh extraction selected 55 of 2,219 authors, 506 of 4,201 claims, and 139 articles; Sol at reasoning effort `none` assessed them without web tools. It cost $5.182 end to end and resolved 56 forecasts, compared with 164 in the web-grounded leaderboard-only run, so the large savings came with materially lower outcome coverage. `deepseek/deepseek-v4-pro` finished 114 stories end to end. It produced 131 extraction artifacts, but 17 did not receive evidence: five had billed research attempts without a usable artifact and 12 were not admitted before the cost cap. Those 17 were left incomplete rather than mixed into the final cohort because the evidence prompt changed from v3.0 to v3.1 before retries. All 114 completed stories use the v3.0 evidence prompt and produced 820 claims, including 359 resolved claims. DeepSeek's $20.927 End-to-end cost is its full paid ledger, including unsuccessful extraction and research attempts.
 
