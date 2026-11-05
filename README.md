@@ -30,7 +30,7 @@ This project is not done. The pipeline, methodology, generated data, and reports
 uv sync
 
 # Set up OpenAI API key into a .env file
-echo "OPENAI_API_KEY=your-key-here" > .env
+echo "DFC_OPENAI_API_KEY=your-key-here" > .env
 ```
 
 ## Usage

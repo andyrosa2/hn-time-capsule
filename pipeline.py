@@ -1377,7 +1377,7 @@ def create_api_client(model: str):
     if is_openrouter_model(model):
         return None
     from openai import OpenAI
-    return OpenAI()
+    return OpenAI(api_key=os.environ["DFC_OPENAI_API_KEY"])
 
 
 def raw_response_output_text(raw_response: dict) -> str:
@@ -1413,9 +1413,9 @@ def raw_response_consulted_sources(raw_response: dict) -> list[dict]:
 
 def post_openrouter_response(body: dict) -> dict:
     """Submit one non-streaming request to OpenRouter's Responses API."""
-    api_key = os.environ.get("OPENROUTER_API_KEY")
+    api_key = os.environ.get("DFC_OPENROUTER_API_KEY")
     if not api_key:
-        raise RuntimeError("OPENROUTER_API_KEY is required for OpenRouter models")
+        raise RuntimeError("DFC_OPENROUTER_API_KEY is required for OpenRouter models")
     response = requests.post(
         "https://openrouter.ai/api/v1/responses",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
