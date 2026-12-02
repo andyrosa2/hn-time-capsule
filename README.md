@@ -29,8 +29,8 @@ This project is not done. The pipeline, methodology, generated data, and reports
 # Install dependencies
 uv sync
 
-# Set up OpenAI API key into a .env file
-echo "DFC_OPENAI_API_KEY=your-key-here" > .env
+# The OpenAI and OpenRouter API keys come from the DPAPI key files
+# %LOCALAPPDATA%\dfc\keys\DFC_OPENAI_API_KEY.dpapi and DFC_OPENROUTER_API_KEY.dpapi (dfc_api_key.py)
 ```
 
 ## Usage
