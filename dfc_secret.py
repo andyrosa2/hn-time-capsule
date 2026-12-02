@@ -1,9 +1,9 @@
-"""Reads an API key stored under the Digital Forces API key rule.
+"""Reads a secret stored under the Digital Forces secret rule.
 
-Each key is a file %LOCALAPPDATA%\\dfc\\keys\\NAME.dpapi, encrypted with DPAPI for the
-current Windows user and with the computer's salt file %LOCALAPPDATA%\\dfc\\keys\\salt
+Each secret is a file %LOCALAPPDATA%\\dfc\\secrets\\NAME.dpapi, encrypted with DPAPI for the
+current Windows user and with the computer's salt file %LOCALAPPDATA%\\dfc\\secrets\\salt
 as the optional entropy. The rule and its rationale are in agent_instructions
-(coding-standards.instructions.md, section "API Keys").
+(coding-standards.instructions.md, section "Secrets").
 """
 
 import ctypes
@@ -18,17 +18,17 @@ class _DataBlob(ctypes.Structure):
     _fields_ = [("cbData", ctypes.wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
 
-def _key_directory() -> Path:
-    return Path(os.environ["LOCALAPPDATA"]) / "dfc" / "keys"
+def _secret_directory() -> Path:
+    return Path(os.environ["LOCALAPPDATA"]) / "dfc" / "secrets"
 
 
-def read_api_key(name: str) -> str:
-    """Returns the API key saved as NAME, for example DFC_OPENROUTER_API_KEY."""
-    key_directory = _key_directory()
-    key_path = key_directory / f"{name}.dpapi"
-    salt_path = key_directory / "salt"
+def read_secret(name: str) -> str:
+    """Returns the secret saved as NAME, for example DFC_OPENROUTER_API_KEY."""
+    secret_directory = _secret_directory()
+    key_path = secret_directory / f"{name}.dpapi"
+    salt_path = secret_directory / "salt"
     if not key_path.is_file():
-        raise FileNotFoundError(f"API key file {key_path} does not exist; save the key {name} on this computer first.")
+        raise FileNotFoundError(f"Secret file {key_path} does not exist; save the secret {name} on this computer first.")
     encrypted = key_path.read_bytes()
     salt = salt_path.read_bytes()
 

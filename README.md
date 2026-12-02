@@ -29,8 +29,8 @@ This project is not done. The pipeline, methodology, generated data, and reports
 # Install dependencies
 uv sync
 
-# The OpenAI and OpenRouter API keys come from the DPAPI key files
-# %LOCALAPPDATA%\dfc\keys\DFC_OPENAI_API_KEY.dpapi and DFC_OPENROUTER_API_KEY.dpapi (dfc_api_key.py)
+# The OpenAI and OpenRouter API keys come from the DPAPI secret files
+# %LOCALAPPDATA%\dfc\secrets\DFC_OPENAI_API_KEY.dpapi and DFC_OPENROUTER_API_KEY.dpapi (dfc_secret.py)
 ```
 
 ## Usage
